@@ -1,13 +1,19 @@
+from datetime import timedelta
+from hashlib import sha256
 from typing import Literal
+from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.responses import JSONResponse
 
+from app.application.pricing import calculate_quote
 from app.application.storage import qr_png
 from app.application.warehouse import OperationError
+from app.domain.logistics import utcnow
 from app.presentation.api.dependencies import operation
 from app.presentation.api.operations_schemas import (
-    Bus, BusChange, Departure, Login, Notice, Person, Shipment, ShipmentChange, Trace, TransportRequest,
+    Bus, BusChange, Departure, Login, Notice, Person, ScheduleImport, Shipment, ShipmentChange, Trace,
+    TransportRequest,
 )
 from app.security import operator, require, token_for, valid_password
 
@@ -25,7 +31,7 @@ def login(body: Login, request: Request):
             return JSONResponse({"detail": "Usuario o contraseña incorrectos."}, status_code=401)
         return {
             "access_token": token_for(user, request.app.state.secret), "token_type": "bearer",
-            "user": {key: user[key] for key in ("id", "username", "name", "role")},
+            "user": {key: user[key] for key in ("id", "username", "name", "role", "company_id", "site_code")},
         }
 
 
@@ -65,6 +71,12 @@ def get_person(person_id: int, request: Request, _=Depends(require("envios", "ve
         return person
 
 
+@router.post("/quotes", tags=["Envíos"])
+def quote(body: TransportRequest, request: Request, _=Depends(require("envios"))):
+    with operation(request) as ops:
+        return calculate_quote(ops.store, body.model_dump())
+
+
 @router.post("/shipments", status_code=201, tags=["Envíos"])
 def create_shipment(body: Shipment, request: Request, user=Depends(require("envios"))):
     with operation(request, user, write=True) as ops:
@@ -100,7 +112,7 @@ def update_shipment(shipment_id: int, body: ShipmentChange, request: Request,
         parcel = ops.get(shipment_id)
         package = body.model_dump(exclude_none=True, include={
             "description", "width", "height", "depth", "weight", "pieces",
-            "fragile", "special_conditions", "authorized", "can_rotate",
+            "fragile", "special_conditions", "authorized", "can_rotate", "service_type", "is_moving",
         })
         assign_bus = bool(body.reassign_bus or body.departure_id)
         if body.cancel or assign_bus or package:
@@ -150,16 +162,14 @@ def receipt_notification(shipment_id: int, body: Notice, request: Request,
 
 @router.get("/tracking/{guide}", response_model=Trace, tags=["Seguimiento"])
 def tracking(guide: str, request: Request):
-    with operation(request) as ops:
+    with operation(request, public_access=True) as ops:
         parcel = ops.get(guide)
         return {name: parcel[name] for name in Trace.model_fields}
 
 
 @router.post("/buses", status_code=201, tags=["Buses"])
 def add_bus(body: Bus, request: Request, user=Depends(require("envios"))):
-    with operation(request, user, write=True) as ops:
-        key = ops.store.insert("buses", body.model_dump())
-        return ops.store.one("SELECT * FROM buses WHERE id=%s", (key,))
+    raise OperationError("No se crean transportes manualmente. Importa una programación oficial autorizada.", 405)
 
 
 @router.get("/buses", tags=["Buses"])
@@ -172,6 +182,10 @@ def buses(request: Request, _=Depends(operator)):
 def update_bus(bus_id: int, body: BusChange, request: Request, user=Depends(require("envios"))):
     with operation(request, user, write=True) as ops:
         changes = body.model_dump(exclude_none=True)
+        if {"max_weight_kg", "max_volume_cm3"}.intersection(changes):
+            changes["capacity_confirmed"] = True
+        if "plate" in changes:
+            changes["plate_confirmed"] = True
         for trip in ops.store.all("""
             SELECT id FROM departures WHERE bus_id=%s AND status IN ('programada','en_carga','en_transito')
         """, (bus_id,)):
@@ -179,7 +193,7 @@ def update_bus(bus_id: int, body: BusChange, request: Request, user=Depends(requ
             if (float(changes.get("max_weight_kg", load["max_weight_kg"])) < load["weight_used"]
                     or float(changes.get("max_volume_cm3", load["max_volume_cm3"])) < load["volume_used"]):
                 raise OperationError("La capacidad no puede quedar por debajo de una carga asignada.")
-        ops.store.update("buses", "id", bus_id, changes)
+        ops.store.update("buses", "id", bus_id, changes | {"last_updated_at": utcnow()})
         bus = ops.store.one("SELECT * FROM buses WHERE id=%s", (bus_id,))
         if not bus:
             raise OperationError("No se encontró el bus.", 404)
@@ -188,27 +202,151 @@ def update_bus(bus_id: int, body: BusChange, request: Request, user=Depends(requ
 
 @router.post("/departures", status_code=201, tags=["Buses"])
 def add_departure(body: Departure, request: Request, user=Depends(require("envios"))):
+    raise OperationError("No se programan salidas manualmente. Importa una programación oficial autorizada.", 405)
+
+
+@router.get("/transport-operators", tags=["Buses"])
+def transport_operators(request: Request, mode: Literal["terrestre", "aereo"],
+                        _=Depends(operator)):
+    with operation(request) as ops:
+        return ops.store.all("""
+            SELECT id,name,website_url,transport_modes,schedule_docs_url,schedule_access_status
+            FROM companies WHERE active AND transport_modes @> ARRAY[%s]::TEXT[]
+            ORDER BY name
+        """, (mode,))
+
+
+@router.post("/transport-schedules/import", tags=["Buses"])
+def import_transport_schedules(body: ScheduleImport, request: Request, user=Depends(require())):
+    now = utcnow()
     with operation(request, user, write=True) as ops:
-        if not ops.store.one("SELECT id FROM buses WHERE id=%s AND enabled", (body.bus_id,)):
-            raise OperationError("Elige un bus habilitado.", 422)
-        key = ops.store.insert("departures", body.model_dump())
-        return ops.store.trip(key)
+        carrier = ops.store.one("""
+            SELECT id,name,website_url,schedule_docs_url,transport_modes FROM companies
+            WHERE id=%s AND active
+        """, (body.carrier_company_id,))
+        if not carrier:
+            raise OperationError("No se encontró una empresa transportadora activa.", 404)
+        host = (urlparse(body.source_url).hostname or "").lower()
+        official_hosts = {
+            (urlparse(source).hostname or "").lower()
+            for source in (carrier["website_url"], carrier["schedule_docs_url"])
+            if source
+        }
+        if not any(host == official_host or host.endswith("." + official_host)
+                   for official_host in official_hosts):
+            raise OperationError("La fuente debe pertenecer al dominio oficial de la transportadora.", 422)
+        modes = set(carrier["transport_modes"])
+        if not modes:
+            raise OperationError("La empresa no tiene modalidades habilitadas.", 422)
+        if body.source_updated_at > now + timedelta(minutes=5):
+            raise OperationError("La fecha de actualización de la fuente no puede ser futura.", 422)
+        if any(not ops.store.one("SELECT code FROM destinations WHERE code=%s", (entry.origin,))
+               or not ops.store.one("SELECT code FROM destinations WHERE code=%s", (entry.destination,))
+               for entry in body.departures):
+            raise OperationError("La importación incluye ciudades no registradas.", 422)
+        if any(entry.origin == entry.destination for entry in body.departures):
+            raise OperationError("El origen y destino de cada salida deben ser distintos.", 422)
+
+        ops.store.run("SELECT set_config('smartlocker.schedule_import','on',true)")
+        owner_company_id = ops.store.tenant()["company_id"]
+        batch_id = ops.store.insert("schedule_import_batches", {
+            "owner_company_id": owner_company_id,
+            "carrier_company_id": carrier["id"],
+            "source_url": body.source_url,
+            "source_updated_at": body.source_updated_at,
+            "imported_by": user["id"],
+            "authorization_reference": body.authorization_reference,
+            "entries_received": len(body.departures),
+        })
+        available = 0
+        for entry in body.departures:
+            mode = entry.transport_mode
+            if mode not in modes:
+                raise OperationError("La programación no coincide con la modalidad habilitada.", 422)
+            identity = entry.vehicle_code
+            placeholder_plate = "PEND-" + sha256((carrier["id"] + identity).encode()).hexdigest()[:10].upper()
+            old_bus = ops.store.one("""
+                SELECT * FROM buses WHERE company_id=%s AND code=%s
+            """, (carrier["id"], identity))
+            has_capacity = entry.max_weight_kg is not None and entry.max_volume_cm3 is not None
+            if old_bus:
+                bus_values = {
+                    "transport_mode": mode, "website_url": carrier["website_url"],
+                    "source_kind": "operator_import", "source_updated_at": body.source_updated_at,
+                    "last_updated_at": now,
+                }
+                if entry.plate:
+                    bus_values.update(plate=entry.plate, plate_confirmed=True)
+                if has_capacity:
+                    bus_values.update(max_weight_kg=entry.max_weight_kg,
+                                      max_volume_cm3=entry.max_volume_cm3,
+                                      capacity_confirmed=True, enabled=True)
+                ops.store.update("buses", "id", old_bus["id"], bus_values)
+                bus_id = old_bus["id"]
+                capacity_available = has_capacity or old_bus["capacity_confirmed"]
+            else:
+                bus_id = ops.store.insert("buses", {
+                    "company_id": carrier["id"], "transport_mode": mode, "code": identity,
+                    "plate": entry.plate or placeholder_plate, "plate_confirmed": bool(entry.plate),
+                    "max_weight_kg": entry.max_weight_kg or 1,
+                    "max_volume_cm3": entry.max_volume_cm3 or 1,
+                    "capacity_confirmed": has_capacity, "enabled": has_capacity,
+                    "website_url": carrier["website_url"], "source_kind": "operator_import",
+                    "source_updated_at": body.source_updated_at, "last_updated_at": now,
+                })
+                capacity_available = has_capacity
+            existing = ops.store.one("""
+                SELECT id FROM departures WHERE company_id=%s AND external_reference=%s
+                  AND scheduled_at=%s
+            """, (carrier["id"], entry.external_reference, entry.scheduled_at))
+            departure_values = {
+                "bus_id": bus_id, "company_id": carrier["id"],
+                "origin": entry.origin, "destination": entry.destination,
+                "scheduled_at": entry.scheduled_at, "estimated_arrival_at": entry.estimated_arrival_at,
+                "parcel_limit": entry.parcel_limit or 1, "source_url": body.source_url,
+                "external_reference": entry.external_reference, "source_kind": "operator_import",
+                "source_updated_at": body.source_updated_at, "last_updated_at": now,
+                "schedule_import_batch_id": batch_id,
+            }
+            if existing:
+                ops.store.update("departures", "id", existing["id"], departure_values)
+                departure_id = existing["id"]
+            else:
+                departure_id = ops.store.insert("departures", departure_values)
+            if (entry.scheduled_at >= now + timedelta(hours=2)
+                    and body.source_updated_at >= now - timedelta(hours=24)
+                    and capacity_available):
+                available += 1
+        ops.store.update("schedule_import_batches", "id", batch_id, {"entries_available": available})
+        return {
+            "batch_id": batch_id, "carrier_company_id": carrier["id"],
+            "source_url": body.source_url, "source_updated_at": body.source_updated_at,
+            "imported_at": now, "entries_received": len(body.departures),
+            "entries_available": available,
+        }
 
 
 @router.get("/departures", tags=["Buses"])
 def departures(request: Request, origin: str | None = None, destination: str | None = None,
-               status: str | None = None, limit: int = Query(100, ge=1, le=200),
+               status: str | None = None, mode: Literal["terrestre", "aereo"] | None = None,
+               carrier_company_id: str | None = None,
+               limit: int = Query(100, ge=1, le=200),
                offset: int = Query(0, ge=0), _=Depends(operator)):
     with operation(request) as ops:
-        return ops.store.trips(origin, destination, status, limit, offset)
+        earliest = utcnow() + timedelta(hours=2)
+        return ops.store.trips(
+            origin, destination, status, limit, offset, carrier_company_id, mode,
+            earliest, available_only=True,
+        )
 
 
 @router.post("/departures/recommend", tags=["Buses"])
 def recommend_trip(body: TransportRequest, request: Request, _=Depends(require("envios"))):
     with operation(request) as ops:
         return ops.recommend({
-            "origin": body.origin, "destination": body.destination, "weight": body.weight_kg,
+            "origin": body.origin, "destination": body.destination, "transport_mode": body.transport_mode, "weight": body.weight_kg,
             "volume_cm3": body.width_cm * body.height_cm * body.depth_cm,
+            "carrier_company_id": body.carrier_company_id or ops.store.tenant()["company_id"],
         })
 
 

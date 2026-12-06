@@ -2,6 +2,10 @@ from datetime import timedelta
 from decimal import Decimal
 from uuid import uuid4
 
+from psycopg.types.json import Jsonb
+
+from app.application.pricing import calculate_quote
+
 from app.application.warehouse import OperationError
 from app.domain.logistics import (
     BOLIVIA, SENDABLE, TRANSITIONS, classify, format_guide, suitable_departures, utcnow,
@@ -12,7 +16,7 @@ class Shipments:
     def __init__(self, store, actor=None, load_minutes=15):
         self.store = store
         self.actor = actor
-        self.load_minutes = load_minutes
+        self.load_minutes = max(120, load_minutes)
 
     def get(self, key):
         key = key.strip().upper() if isinstance(key, str) else key
@@ -33,7 +37,11 @@ class Shipments:
         return self.get(guide)
 
     def recommend(self, data, current_departure=None, now=None):
-        route = self.store.trips(data["origin"], data["destination"], limit=1000)
+        route = self.store.trips(
+            data["origin"], data["destination"], limit=1000,
+            company_id=data.get("carrier_company_id"), transport_mode=data.get("transport_mode"),
+            available_after=(now or utcnow()) + timedelta(minutes=self.load_minutes), available_only=True,
+        )
         earliest = (now or utcnow()) + timedelta(minutes=self.load_minutes)
         suggested = list(suitable_departures(route, data, earliest, current_departure))
         return {"recommended": suggested[0] if suggested else None, "alternatives": suggested[1:]}
@@ -47,6 +55,13 @@ class Shipments:
             updates["size"] = classify(values)
         if "pieces" in changes:
             updates["single_piece"] = values["pieces"] == 1
+        if {"weight", "width", "height", "depth", "service_type", "is_moving"}.intersection(changes):
+            requested_type = changes.get("service_type", parcel.get("service_type", "encomienda"))
+            moving = changes.get("is_moving", parcel.get("is_moving", False))
+            updates["service_type"] = (
+                "carga" if requested_type == "carga" or moving or values["weight"] >= 30
+                or updates.get("size", parcel["size"]) == "grande" else "encomienda"
+            )
         self.store.update("parcels", "guide", parcel["guide"], updates)
         updated = self.get(parcel["guide"])
         if assign_bus:
@@ -61,17 +76,40 @@ class Shipments:
 
     def create(self, data, now=None):
         now = now or utcnow()
+        tenant = self.store.tenant()
         cities = {city["code"] for city in self.store.destinations()}
         if data["origin"] not in cities or data["destination"] not in cities:
             raise OperationError("La ciudad de origen o destino no existe.", 422)
         if data["origin"] == data["destination"]:
             raise OperationError("El origen y el destino deben ser diferentes.", 422)
+        modality = data.get("transport_mode", "terrestre")
+        carrier_company_id = data.get("carrier_company_id") or tenant["company_id"]
+        carrier = self.store.one("""
+            SELECT id,name,transport_modes FROM companies WHERE id=%s AND active
+        """, (carrier_company_id,))
+        if not carrier or modality not in carrier["transport_modes"]:
+            raise OperationError("Selecciona una empresa habilitada para esta modalidad.", 422)
+        corporate_account_code = data.get("corporate_account_code")
+        corporate_account = None
+        if data["mode"] == "cuenta_corporativa":
+            corporate_account = self.store.one("""
+                SELECT code,locker_eligible FROM corporate_accounts
+                WHERE company_id=%s AND code=%s AND active
+            """, (tenant["company_id"], corporate_account_code))
+            if not corporate_account:
+                raise OperationError("La cuenta corporativa no está activa para esta empresa.", 422)
+        quote = calculate_quote(self.store, data) if data.get("amount") is None else None
+        amount = Decimal(quote["total"]) if quote else data["amount"]
+        if data.get("expected_quote") is not None and data["expected_quote"] != amount:
+            raise OperationError("La tarifa cambió. Actualiza la cotización antes de guardar.", 409)
         measurements = {
             "width": data["width_cm"], "height": data["height_cm"], "depth": data["depth_cm"],
             "weight": data["weight_kg"], "can_rotate": data["can_rotate"],
         }
         route = {
             "origin": data["origin"], "destination": data["destination"], "weight": data["weight_kg"],
+            "transport_mode": modality,
+            "carrier_company_id": carrier_company_id,
             "volume_cm3": data["width_cm"] * data["height_cm"] * data["depth_cm"],
         }
         ID = data.get("departure_id")
@@ -84,18 +122,29 @@ class Shipments:
         guide = format_guide(data["destination"], day, number)
         sender = self.store.save_person(data["sender"])
         recipient = self.store.save_person(data["recipient"])
+        package_size = classify(measurements)
+        service_type = (
+            "carga" if data.get("service_type") == "carga" or data.get("is_moving")
+            or data["weight_kg"] >= 30 or package_size == "grande" else "encomienda"
+        )
         self.store.insert("parcels", {
             "guide": guide, "bus_reference": trip["bus_code"] if trip else "",
+            "company_id": tenant["company_id"], "site_code": tenant["site_code"],
+            "carrier_company_id": carrier_company_id,
+            "carrier_reference": data.get("carrier_reference"),
+            "service_type": service_type, "is_moving": data.get("is_moving", False),
+            "corporate_account_code": corporate_account_code,
             "status": "registrada", "sender_id": sender, "recipient_id": recipient,
             "origin": data["origin"], "destination": data["destination"],
             "departure_id": trip["id"] if trip else None, "registered_at": now,
-            **measurements, "size": classify(measurements), "pieces": data["pieces"],
+            "transport_mode": modality, "transport_quote": Jsonb(quote) if quote else None,
+            **measurements, "size": package_size, "pieces": data["pieces"],
             "description": data["description"], "prepaid": data["mode"] == "prepago",
             "single_piece": data["pieces"] == 1, "authorized": data["authorized"],
             "fragile": data["fragile"], "special_conditions": data["special_conditions"],
             "requires_review": data["special_conditions"], "observations": data.get("observations"),
         })
-        self.store.insert("payments", {"guide": guide, "mode": data["mode"], "total": data["amount"]}, "guide")
+        self.store.insert("payments", {"guide": guide, "mode": data["mode"], "total": amount}, "guide")
         for event in ("registro", "guia_generada"):
             self.store.event(guide, event, self.actor, after="registrada")
         parcel = self.transition(
@@ -103,7 +152,7 @@ class Shipments:
             ("bus_manual" if ID else "bus_automatico") if trip else "pendiente_transporte",
         )
         if data["mode"] == "prepago" and data["confirm_payment"]:
-            parcel = self.pay(guide, data["amount"], data["payment_method"], uuid4())
+            parcel = self.pay(guide, amount, data["payment_method"], uuid4())
         return parcel
 
     @staticmethod

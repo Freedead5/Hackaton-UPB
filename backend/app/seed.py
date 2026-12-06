@@ -18,29 +18,55 @@ def seed(database, occupied=False):
     now = utcnow()
     password = os.getenv("SMARTLOCKER_DEMO_PASSWORD", "SmartLockerDemo!")
     with database.session(write=True) as repository:
+        repository.connection.execute("SELECT set_config('smartlocker.global_admin','on',true)")
+        repository.connection.execute("SELECT set_config('smartlocker.company_id','trans-copacabana',true)")
+        repository.connection.execute("SELECT set_config('smartlocker.site_code','BIMODAL',true)")
         store = OperationsStore(repository.connection)
         users = [
-            ("demo", "Ana Rojas (demo)", "admin"),
-            ("envios", "Operador de envíos", "envios"),
-            ("recepcion", "Operador de recepción", "recepcion"),
-            ("ventanilla", "Operador de ventanilla", "ventanilla"),
+            ("demo", "Ana Rojas (demo)", "admin", "trans-copacabana", "BIMODAL"),
+            ("envios", "Operador de envíos", "envios", "trans-copacabana", "BIMODAL"),
+            ("recepcion", "Operador de recepción", "recepcion", "trans-copacabana", "BIMODAL"),
+            ("ventanilla", "Operador de ventanilla", "ventanilla", "trans-copacabana", "BIMODAL"),
+            ("eldorado_envios", "Operador El Dorado", "envios", "el-dorado", "ELDORADO-BIMODAL"),
+            ("eldorado_recepcion", "Recepción El Dorado", "recepcion", "el-dorado", "ELDORADO-BIMODAL"),
+            ("eldorado_ventanilla", "Ventanilla El Dorado", "ventanilla", "el-dorado", "ELDORADO-BIMODAL"),
         ]
-        for username, name, role in users:
+        configure_demo_sites(store)
+        for username, name, role, company_id, site_code in users:
             if not store.one("SELECT id FROM operators WHERE username=%s", (username,)):
                 store.insert("operators", {
-                    "username": username, "name": name, "role": role, "password_hash": password_hasher.hash(password),
+                    "username": username, "name": name, "role": role,
+                    "company_id": company_id, "site_code": site_code,
+                    "password_hash": password_hasher.hash(password),
                 })
+            store.run("UPDATE operators SET company_id=%s,site_code=%s WHERE username=%s",
+                      (company_id, site_code, username))
         demo = store.one("SELECT id FROM operators WHERE username='demo'")["id"]
         ops = Storage(store, demo)
-        routes = [("042", "SCZ", "LPZ"), ("037", "SCZ", "CBB"), ("055", "LPZ", "SCZ"),
-                  ("061", "CBB", "SCZ"), ("073", "SCZ", "TJA"), ("088", "SCZ", "ORU")]
+        routes = [
+            ("042", "SCZ", "LPZ", "trans-copacabana", "terrestre"),
+            ("037", "SCZ", "CBB", "trans-copacabana", "terrestre"),
+            ("055", "LPZ", "SCZ", "trans-copacabana", "terrestre"),
+            ("061", "CBB", "SCZ", "trans-copacabana", "terrestre"),
+            ("073", "SCZ", "TJA", "trans-copacabana", "terrestre"),
+            ("088", "SCZ", "ORU", "trans-copacabana", "terrestre"),
+            ("DEMO-101", "LPZ", "SCZ", "boa-cargo", "aereo"),
+        ]
         bus_ids = {}
-        for i, (code, origin, destination) in enumerate(routes):
+        for i, (code, origin, destination, company_id, mode) in enumerate(routes):
             store.run("""
-                INSERT INTO buses (code,plate,max_weight_kg,max_volume_cm3)
-                VALUES (%s,%s,550,12000000) ON CONFLICT (code) DO NOTHING
-            """, (code, "D-" + code))
-            bus_id = store.one("SELECT id FROM buses WHERE code=%s", (code,))["id"]
+                INSERT INTO buses
+                    (company_id,code,plate,max_weight_kg,max_volume_cm3,transport_mode,website_url,
+                     source_kind,capacity_confirmed,plate_confirmed,enabled)
+                VALUES (%s,%s,%s,550,12000000,%s,%s,'demo',true,true,true)
+                ON CONFLICT (company_id,code) DO UPDATE SET
+                    source_kind='demo',capacity_confirmed=true,plate_confirmed=true,enabled=true
+            """, (company_id, code, "D-" + code, mode,
+                  "https://www.boa.bo/" if mode == "aereo" else
+                  "https://www.flotaeldorado.com/" if company_id == "el-dorado" else
+                  "https://transcopacabanasa.com.bo/index.php/destinos/carga-encomienda"))
+            bus_id = store.one("SELECT id FROM buses WHERE company_id=%s AND code=%s",
+                               (company_id, code))["id"]
             bus_ids[code] = bus_id
             if not store.one("""
                 SELECT id FROM departures WHERE bus_id=%s AND origin=%s AND destination=%s
@@ -48,19 +74,114 @@ def seed(database, occupied=False):
             """, (bus_id, origin, destination, now + timedelta(minutes=45))):
                 scheduled = (now + timedelta(hours=2 + i)).replace(second=0, microsecond=0)
                 store.run("""
-                    INSERT INTO departures (bus_id,origin,destination,scheduled_at,estimated_arrival_at)
-                    VALUES (%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING
-                """, (bus_id, origin, destination, scheduled, scheduled + timedelta(hours=9)))
+                    INSERT INTO departures
+                        (bus_id,company_id,origin,destination,scheduled_at,estimated_arrival_at,
+                         source_url,external_reference,source_kind,source_updated_at)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'demo',clock_timestamp())
+                    ON CONFLICT (bus_id,scheduled_at) DO UPDATE SET
+                        company_id=excluded.company_id,source_kind='demo',source_url=excluded.source_url,
+                        external_reference=excluded.external_reference,source_updated_at=excluded.source_updated_at
+                """, (bus_id, company_id, origin, destination, scheduled,
+                      scheduled + timedelta(hours=1 if mode == "aereo" else 9),
+                      "https://www.boa.bo/" if mode == "aereo" else
+                      "https://www.flotaeldorado.com/" if company_id == "el-dorado" else
+                      "https://transcopacabanasa.com.bo/index.php/destinos/carga-encomienda", code))
         marker = store.one("SELECT seeded_at FROM demo_runs WHERE name='occupied-v1'")
         if occupied and not marker:
             seed_occupied(ops, store, bus_ids, now)
             store.insert("demo_runs", {"name": "occupied-v1"}, "name")
 
 
+def configure_demo_sites(store):
+    sites = [
+        ("ELDORADO-BIMODAL", "SCZ", "Terminal Bimodal · El Dorado", "el-dorado", "terminal",
+         "05:00", "23:00", "https://www.flotaeldorado.com/"),
+        ("BOA-CARGO-SCZ", "SCZ", "BoA Cargo · Punto de entrega por habilitar", "boa-cargo", "airport",
+         "06:00", "22:00", "https://www.boa.bo/"),
+    ]
+    for code, city, label, company, kind, opens, closes, website in sites:
+        store.run("""
+            INSERT INTO warehouses (code,city,label,company_id,site_type,opening_time,closing_time,website_url,active)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
+            ON CONFLICT (code) DO NOTHING
+        """, (code, city, label, company, kind, opens, closes, website, company != "boa-cargo"))
+    store.run("""
+        INSERT INTO locker_modules (code,warehouse_code,label)
+        VALUES ('ED-QR-BIMODAL','ELDORADO-BIMODAL','Casilleros El Dorado')
+        ON CONFLICT (code) DO NOTHING
+    """)
+    for index in range(1, 25):
+        size = "pequeno" if index <= 12 else "mediano" if index <= 20 else "grande"
+        width, height, depth, weight = (
+            (40, 30, 50, 8) if size == "pequeno" else
+            (50, 45, 55, 18) if size == "mediano" else (80, 45, 55, 30)
+        )
+        code = f"ED-C-{index:02d}"
+        store.run("""
+            INSERT INTO slots (code,kind,warehouse_code,module_code,width,height,depth,weight,accepts_fragile,
+                size,nominal_width,nominal_height,nominal_depth,opening_width,opening_height,
+                layout_row,layout_column,relative_width,relative_height,x,y)
+            VALUES (%s,'casillero','ELDORADO-BIMODAL','ED-QR-BIMODAL',%s,%s,%s,%s,false,%s,
+                %s,%s,%s,%s,%s,%s,%s,%s,1,%s,%s)
+            ON CONFLICT (code) DO NOTHING
+        """, (code, width, height, depth, weight, size, width, height, depth, width, height,
+              1 if index <= 12 else 2, (index - 1) % 12 + 1, width / 40,
+              ((index - 1) % 12) * width, ((index - 1) // 12) * 30))
+    store.run("""
+        INSERT INTO locker_state (slot_code)
+        SELECT code FROM slots WHERE warehouse_code='ELDORADO-BIMODAL' AND kind='casillero'
+        ON CONFLICT (slot_code) DO NOTHING
+    """)
+    shelves = (
+        (3, 6, "pequeno", 40, 40, 60, 10, 2),
+        (2, 4, "mediano", 60, 45, 60, 20, 2),
+        (1, 2, "grande", 120, 50, 60, 45, 2),
+    )
+    for rack_number in range(1, 5):
+        rack_code = f"ED-R{rack_number}"
+        store.run("""
+            INSERT INTO racks (code,label,warehouse_code)
+            VALUES (%s,%s,'ELDORADO-BIMODAL')
+            ON CONFLICT (code) DO NOTHING
+        """, (rack_code, f"Rack {rack_number} · El Dorado"))
+        for level, quantity, size, width, height, depth, weight, clearance in shelves:
+            store.run("""
+                INSERT INTO rack_levels (rack_code,level) VALUES (%s,%s)
+                ON CONFLICT DO NOTHING
+            """, (rack_code, level))
+            for column in range(1, quantity + 1):
+                slot_code = f"{rack_code}-N{level}-{chr(64 + column)}"
+                store.run("""
+                    INSERT INTO slots (
+                        code,kind,rack_code,level,warehouse_code,width,height,depth,weight,
+                        accepts_fragile,size,nominal_width,nominal_height,nominal_depth,
+                        opening_width,opening_height,layout_row,layout_column,relative_width,x,y
+                    ) VALUES (%s,'rack',%s,%s,'ELDORADO-BIMODAL',%s,%s,%s,%s,%s,%s,
+                        %s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                    ON CONFLICT (code) DO NOTHING
+                """, (slot_code, rack_code, level, width - clearance, height - clearance,
+                      depth - clearance, weight, level == 2, size, width, height, depth,
+                      width - clearance, height - clearance, 4 - level, column,
+                      width / 40, (column - 1) * width,
+                      0 if level == 3 else 40 if level == 2 else 85))
+    for company, site, amount in (
+        ("trans-copacabana", "BIMODAL", Decimal("4800.00")),
+        ("el-dorado", "ELDORADO-BIMODAL", Decimal("4800.00")),
+    ):
+        store.run("""
+            INSERT INTO commercial_contracts (company_id,site_code,modality,contracted_capacity,monthly_fee)
+            VALUES (%s,%s,'dedicated_monthly',24,%s)
+            ON CONFLICT (company_id,site_code,active_from) DO NOTHING
+        """, (company, site, amount))
+
+
 def seed_occupied(ops, store, bus_ids, now):
     old = now - timedelta(days=5)
     trip = store.insert("departures", {
-        "bus_id": bus_ids["055"], "origin": "LPZ", "destination": "SCZ",
+        "bus_id": bus_ids["055"], "company_id": "trans-copacabana",
+        "origin": "LPZ", "destination": "SCZ", "source_kind": "demo",
+        "source_url": "https://transcopacabanasa.com.bo/index.php/destinos/carga-encomienda",
+        "source_updated_at": now,
         "scheduled_at": old + timedelta(hours=1), "estimated_arrival_at": old + timedelta(hours=10),
     })
 
@@ -103,7 +224,10 @@ def seed_occupied(ops, store, bus_ids, now):
                 ops.assisted(result["shipment"], "DEMO-005", "", True)
     ops.create(package(11, origin="SCZ", destination="CIJ", departure_id=None), now)
     transit_trip = store.insert("departures", {
-        "bus_id": bus_ids["061"], "origin": "CBB", "destination": "SCZ",
+        "bus_id": bus_ids["061"], "company_id": "trans-copacabana",
+        "origin": "CBB", "destination": "SCZ", "source_kind": "demo",
+        "source_url": "https://transcopacabanasa.com.bo/index.php/destinos/carga-encomienda",
+        "source_updated_at": now,
         "scheduled_at": now + timedelta(hours=1), "estimated_arrival_at": now + timedelta(hours=8),
     })
     ops.create(package(12, origin="CBB", departure_id=transit_trip), now)

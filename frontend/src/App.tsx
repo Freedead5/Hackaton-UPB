@@ -1,3 +1,4 @@
+import { Brand } from './components/Brand'
 import { useState } from 'react'
 import type { FormEvent } from 'react'
 import { Link, Navigate, NavLink, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
@@ -21,7 +22,7 @@ export function App() {
 
   if (location.pathname === '/autoservicio' || location.pathname === '/clientes') {
     return <main className="kiosk-shell stack">
-      <Link to="/"><img className="brand" src="/smartlocker-logo.png" alt="SmartLocker Bimodal" /></Link>
+      <Link to="/"><Brand /></Link>
       {location.pathname === '/clientes' ? <ClientPickupPage /> :
         <><Link className="button secondary" to="/clientes">Programar retiro en ventanilla</Link><PickupPage kiosk /></>}
     </main>
@@ -45,7 +46,7 @@ function Login({ onLogin }: { onLogin: () => void }) {
 
   return <main className="login-page">
     <section className="login-card panel">
-      <img className="brand" src="/smartlocker-logo.png" alt="SmartLocker Bimodal" />
+      <Brand />
       <h1>Acceso de operadores</h1>
       <form className="stack" onSubmit={(event) => { event.preventDefault(); void login(username, password) }}>
         <label>Usuario<input autoComplete="username" required value={username} onChange={(event) => setUsername(event.target.value)} /></label>
@@ -61,7 +62,7 @@ function Login({ onLogin }: { onLogin: () => void }) {
 
 const links = [
   ['/', 'Envíos', Box], ['/recepcion', 'Recepción', Download], ['/almacen', 'Almacén', Warehouse],
-  ['/retiro', 'Retiro', Hand], ['/buses', 'Buses', BusFront], ['/alertas', 'Alertas', TriangleAlert],
+  ['/retiro', 'Retiro', Hand], ['/buses', 'Transportes', BusFront], ['/alertas', 'Alertas', TriangleAlert],
 ] as const
 const roleName = { admin: 'Administración', envios: 'Operador de envíos', recepcion: 'Recepción y almacén', ventanilla: 'Operador de ventanilla' }
 
@@ -77,7 +78,7 @@ function OperationsShell({ user, onExit }: { user: User; onExit: () => void }) {
   }
   return (
     <div className="app-layout">
-      <Link to="/" className="brand-area"><img className="brand" src="/smartlocker-logo.png" alt="SmartLocker Bimodal" /></Link>
+      <Link to="/" className="brand-area"><Brand /></Link>
       <header className="topbar">
         <form className="global-search" onSubmit={search}><Search size={20} />
           <input aria-label="Buscar encomienda por número de guía" placeholder="Buscar encomienda por número de guía…" value={guide} onChange={(event) => setGuide(event.target.value)} />
@@ -100,10 +101,10 @@ function OperationsShell({ user, onExit }: { user: User; onExit: () => void }) {
           <Route path="/envios" element={<Navigate to="/" replace />} />
           <Route path="/envios/:guide" element={<ShipmentDetails user={user} />} />
           <Route path="/recepcion" element={<ReceptionPage key={location.search} />} />
-          <Route path="/almacen" element={<WarehousePage key={location.search} />} />
-          <Route path="/racks" element={<WarehousePage initial="rack" />} />
+          <Route path="/almacen" element={<WarehousePage key={location.search} user={user} />} />
+          <Route path="/racks" element={<WarehousePage initial="rack" user={user} />} />
           <Route path="/retiro" element={<PickupPage key={location.search} />} />
-          <Route path="/buses" element={<BusesPage key={location.search} />} />
+          <Route path="/buses" element={<BusesPage key={location.search} user={user} />} />
           <Route path="/alertas" element={<AlertsPage user={user} />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>

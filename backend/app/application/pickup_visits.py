@@ -2,7 +2,7 @@ import hmac
 from datetime import timedelta
 
 from app.application.warehouse import OperationError
-from app.domain.logistics import utcnow
+from app.domain.logistics import eligible, utcnow
 
 
 class PickupVisits:
@@ -14,6 +14,9 @@ class PickupVisits:
     def access_code(self, guide):
         return hmac.digest(self.secret, ("rack-visit:" + guide).encode(), "sha256").hex()[:32].upper()
 
+    def locker_access_code(self, guide):
+        return hmac.digest(self.secret, ("locker-appointment:" + guide).encode(), "sha256").hex()[:32].upper()
+
     def active_parcel(self, guide):
         parcel = self.store.parcel(guide)
         if parcel and parcel["status"] == "disponible" and parcel["slot_kind"] == "rack":
@@ -23,6 +26,19 @@ class PickupVisits:
     def authorize(self, guide, code):
         valid = hmac.compare_digest(self.access_code(guide).encode(), code.strip().upper().encode())
         return self.active_parcel(guide) if valid else None
+
+    def active_locker_parcel(self, guide):
+        parcel = self.store.parcel(guide)
+        if (parcel and parcel["status"] == "disponible" and parcel["slot_kind"] == "casillero"
+                and eligible(parcel)):
+            return parcel
+        return None
+
+    def authorize_locker(self, guide, code):
+        valid = hmac.compare_digest(
+            self.locker_access_code(guide).encode(), code.strip().upper().encode()
+        )
+        return self.active_locker_parcel(guide) if valid else None
 
     def schedule(self, parcel, scheduled_at):
         now = utcnow()

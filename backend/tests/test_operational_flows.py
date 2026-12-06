@@ -1,6 +1,6 @@
 import os
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from uuid import uuid4
 
 import psycopg
@@ -43,6 +43,22 @@ def call(system, method, route, body=None, status=200, public=False):
     return response.content
 
 
+def call_as(system, headers, method, route, body=None, status=200):
+    client = system[0]
+    response = client.request(method, "/api/v1" + route, json=body, headers=headers)
+    assert response.status_code == status, (route, response.status_code, response.text[:500])
+    return response.json() if response.headers["content-type"].startswith("application/json") else response.content
+
+
+def login(system, username, password=None):
+    response = system[0].post("/api/v1/auth/login", json={
+        "username": username,
+        "password": password or os.getenv("SMARTLOCKER_DEMO_PASSWORD", "SmartLockerDemo!"),
+    })
+    assert response.status_code == 200
+    return {"Authorization": "Bearer " + response.json()["access_token"]}
+
+
 def new_trip(system, capacity=40):
     departure = utcnow() + timedelta(hours=3)
     with system[2].session(write=True) as repo:
@@ -51,6 +67,7 @@ def new_trip(system, capacity=40):
         return store.insert("departures", {
             "bus_id":bus, "origin":"LPZ", "destination":"SCZ", "scheduled_at":departure,
             "estimated_arrival_at":departure+timedelta(hours=9), "parcel_limit":capacity,
+            "source_kind":"demo", "source_updated_at":utcnow(),
         })
 
 
@@ -93,6 +110,10 @@ def test_layout_and_permissions(system):
     token = c.post("/api/v1/auth/login", json={"username":"envios",
         "password":os.getenv("SMARTLOCKER_DEMO_PASSWORD","SmartLockerDemo!")}).json()["access_token"]
     assert c.post("/api/v1/alerts/check", headers={"Authorization":"Bearer "+token}).status_code == 403
+    assert {item["id"] for item in call(system, "GET", "/transport-operators?mode=terrestre")} == {
+        "trans-copacabana", "el-dorado",
+    }
+    assert [item["id"] for item in call(system, "GET", "/transport-operators?mode=aereo")] == ["boa-cargo"]
 
 
 def test_guide_counter_and_concurrent_capacity(system):
@@ -132,6 +153,7 @@ def test_locker_flow_identification_expiry_single_use_and_audit(system):
     with system[2].session(write=True) as repo:
         repo.connection.execute("UPDATE qr_tokens SET expires_at=clock_timestamp()-interval '1 second' WHERE guide=%s", (guide,))
     call(system,"POST","/pickup/validate-qr",{"token":first["token"]},403,True)
+    assert call(system, "GET", "/commercial/summary")["expired_reservations"] == 1
     call(system,"POST","/pickup/validate-qr",{"token":"SMARTLOCKER:GUIA:"+guide},403,True)
     token = call(system,"POST","/pickup/issue-qr",{"guide":guide})["credential"]["token"]
     assert call(system,"POST","/pickup/validate-qr",{"token":token},public=True)["slot_code"] == reserved["slot_code"]
@@ -141,6 +163,13 @@ def test_locker_flow_identification_expiry_single_use_and_audit(system):
     call(system,"POST","/pickup/confirm",{"token":token,"removed":True,"closed":False},409,True)
     assert call(system,"POST","/pickup/confirm",{"token":token,"removed":True,"closed":True},public=True)["status"] == "entregada"
     call(system,"POST","/pickup/validate-qr",{"token":token},403,True)
+    with system[2].session() as repo:
+        assert repo.connection.execute(
+            "SELECT count(*) AS count FROM pickup_completions WHERE guide=%s", (guide,)
+        ).fetchone()["count"] == 1
+        assert repo.connection.execute(
+            "SELECT status FROM capacity_requests WHERE guide=%s ORDER BY id DESC LIMIT 1", (guide,)
+        ).fetchone()["status"] == "retirada"
     assert call(system,"GET",f"/warehouse/positions/{reserved['slot_code']}")["position"]["state"] == "disponible"
     history = call(system,"GET",f"/shipments/{shipment['id']}/history")
     assert {"guia_generada","reserva","apertura","cierre","retiro_confirmado"}.issubset({row["kind"] for row in history})
@@ -153,11 +182,13 @@ def test_payment_identity_and_fifo_on_release(system):
     first, second = (payload(trip, **values), payload(trip, **values))
     parent = call(system,"POST","/shipments",first,201)
     waiting = call(system,"POST","/shipments",second,201)
+    assert parent["service_type"] == waiting["service_type"] == "carga"
     arrive(system, trip)
     with system[2].session(write=True) as repo:
         repo.connection.execute("UPDATE slots SET enabled=(code='R1-N1-A') WHERE kind='rack' AND level=1")
     try:
-        assert receive(system,parent["guide"])["slot_code"] == "R1-N1-A"
+        cargo_position = receive(system,parent["guide"])
+        assert cargo_position["slot_code"] == "R1-N1-A" and cargo_position["slot_kind"] == "rack"
         assert receive(system,waiting["guide"])["status"] == "espera_espacio"
         assert deposit(system,parent["guide"])["credential"] is None
         identity = {"guide":parent["guide"],"identity_number":first["recipient"]["identity_number"],"confirmed":True}
@@ -298,3 +329,262 @@ def test_rack_client_schedules_arrives_and_staff_acknowledges(system):
     })
     assert not any(item["guide"] == guide for item in call(system, "GET", "/pickup/visits"))
     call(system, "POST", "/customer/pickup/arrive", credentials, 403, public=True)
+
+
+def test_locker_appointment_queries_do_not_consume_and_expiry_returns_to_rack(system):
+    expired_before = call(system, "GET", "/commercial/summary")["expired_reservations"]
+    trip = new_trip(system)
+    shipment = call(system, "POST", "/shipments", payload(trip), 201)
+    guide = shipment["guide"]
+    arrive(system, trip)
+    reserved = receive(system, guide)
+    assert reserved["slot_kind"] == "casillero"
+    credential = deposit(system, guide)["credential"]
+    access = call(system, "POST", "/pickup/locker/access-code", {"guide": guide})
+    scheduled_at = utcnow() + timedelta(hours=8)
+    scheduled = call(system, "POST", "/customer/locker/schedule", {
+        **access, "scheduled_at": scheduled_at.isoformat(),
+    }, public=True)
+    assert scheduled["status"] == "scheduled"
+    assert datetime.fromisoformat(scheduled["expires_at"]) == scheduled_at + timedelta(hours=24)
+    current_token = scheduled["credential"]["token"]
+    appointment = call(system, "POST", "/customer/locker/appointment", access, public=True)
+    assert appointment["status"] == "scheduled"
+    assert datetime.fromisoformat(appointment["scheduled_at"]) == scheduled_at
+
+    with system[2].session() as repo:
+        before = repo.connection.execute("""
+            SELECT used_at,revoked_at FROM qr_tokens WHERE guide=%s AND digest=encode(sha256(%s::bytea),'hex')
+        """, (guide, current_token.encode())).fetchone()
+        assert before == {"used_at": None, "revoked_at": None}
+        assert repo.connection.execute(
+            "SELECT count(*) AS count FROM pickup_completions WHERE guide=%s", (guide,)
+        ).fetchone()["count"] == 0
+        assert repo.connection.execute("SELECT status FROM parcels WHERE guide=%s", (guide,)).fetchone()["status"] == "disponible"
+
+    expired_at = utcnow() - timedelta(minutes=1)
+    expired_schedule = expired_at - timedelta(hours=24)
+    with system[2].session(write=True) as repo:
+        repo.connection.execute("""
+            UPDATE locker_appointments SET scheduled_at=%s,expires_at=%s WHERE guide=%s
+        """, (expired_schedule, expired_at, guide))
+        repo.connection.execute("UPDATE parcels SET locker_pickup_at=%s WHERE guide=%s", (expired_schedule, guide))
+        repo.connection.execute("""
+            UPDATE qr_tokens SET expires_at=%s WHERE guide=%s AND used_at IS NULL AND revoked_at IS NULL
+        """, (expired_at, guide))
+    assert call(system, "POST", "/customer/locker/appointment", access, public=True)["status"] == "expired"
+    call(system, "POST", "/pickup/validate-qr", {"token": current_token}, 403, public=True)
+    call(system, "POST", "/customer/locker/schedule", {
+        **access, "scheduled_at": (utcnow() + timedelta(hours=8)).isoformat(),
+    }, 409, public=True)
+
+    layout = call(system, "GET", "/warehouse/layout")
+    rack = next(position for row in layout["racks"] for position in row["positions"]
+                if position["state"] == "disponible")
+    moved = call(system, "POST", "/warehouse/reassign", {
+        "guide": guide, "code": rack["code"], "confirmed": True,
+    })
+    assert moved["shipment"]["slot_kind"] == "rack"
+    assert call(system, "POST", "/customer/locker/appointment", access, 403, public=True)["detail"]
+    assert call(system, "GET", "/commercial/summary")["expired_reservations"] == expired_before + 1
+
+
+def test_moving_package_is_cargo_and_requires_assisted_rack_pickup(system):
+    trip = new_trip(system)
+    shipment = call(system, "POST", "/shipments", payload(trip, is_moving=True), 201)
+    assert shipment["service_type"] == "carga"
+    arrive(system, trip)
+    reserved = receive(system, shipment["guide"])
+    assert reserved["slot_kind"] == "rack"
+    assert deposit(system, shipment["guide"])["credential"] is None
+
+
+def test_bimodal_quote_provinces_and_cargo_release(system):
+    from decimal import Decimal
+    from app.security import password_hasher
+
+    password = "TestPassword123!"
+    with system[2].session(write=True) as repo:
+        repo.connection.execute("SELECT set_config('smartlocker.global_admin','on',true)")
+        OperationsStore(repo.connection).insert("operators", {
+            "username": "boa_test_operator", "name": "Operador BoA de prueba",
+            "role": "admin", "company_id": "boa-cargo", "site_code": "BOA-CARGO-SCZ",
+            "password_hash": password_hasher.hash(password),
+        })
+    boa_system = (system[0], login(system, "boa_test_operator", password), system[2])
+
+    cities = call(boa_system, "GET", "/destinations")
+    assert len([city for city in cities if city["province"]]) == 15
+    route = {
+        "origin": "LPZ", "destination": "SCZ", "width_cm": 60, "height_cm": 40,
+        "depth_cm": 40, "weight_kg": 2, "transport_mode": "aereo",
+        "carrier_company_id": "boa-cargo",
+    }
+    quote = call(boa_system, "POST", "/quotes", route)
+    assert quote["billable_kg"] == "16.0"
+    assert quote["total"] == "185.00"
+    recommendation = call(boa_system, "POST", "/departures/recommend", route)["recommended"]
+    assert recommendation["transport_mode"] == "aereo"
+    shipment = call(boa_system, "POST", "/shipments", payload(
+        recommendation["id"], **route, amount=None, expected_quote=quote["total"],
+    ), status=201)
+    assert Decimal(str(shipment["total"])) == Decimal(quote["total"])
+    assert shipment["transport_quote"] == quote
+    call(boa_system, "POST", f"/departures/{recommendation['id']}/depart")
+    call(boa_system, "POST", f"/departures/{recommendation['id']}/arrive")
+    guide = {"guide": shipment["guide"]}
+    assert boa_system[0].post("/api/v1/reception/verify", json=guide, headers=boa_system[1]).status_code >= 400
+    assert call(boa_system, "POST", "/reception/release-cargo", guide)["cargo_released_at"]
+    assert call(boa_system, "POST", "/reception/verify", guide)["status"] == "recibida_destino"
+
+    outside = call(system, "POST", "/shipments", payload(
+        None, destination="SCZ-WAR", amount=None,
+    ), status=201)
+    assert outside["destination"] == "SCZ-WAR"
+    assert outside["status"] == "pendiente_transporte"
+
+
+def test_company_isolation_and_branch_specific_capacity(system):
+    primary_trip = new_trip(system)
+    primary = call(system, "POST", "/shipments", payload(primary_trip), 201)
+    trans_reference = call(system, "POST", "/shipments",
+                            payload(primary_trip, carrier_reference="SHARED-REF-01"), 201)
+    with system[2].session(write=True) as repo:
+        repo.connection.execute("UPDATE operators SET role='admin' WHERE username='eldorado_envios'")
+    ed_headers = login(system, "eldorado_envios")
+    assert call_as(system, ed_headers, "GET", "/company/current")["id"] == "el-dorado"
+    assert [site["code"] for site in call_as(system, ed_headers, "GET", "/sites")] == ["ELDORADO-BIMODAL"]
+    assert call_as(system, ed_headers, "GET", f"/shipments/guide/{primary['guide']}", status=404)["detail"]
+    assert not any(item["guide"] == primary["guide"] for item in
+                   call_as(system, ed_headers, "GET", "/shipments"))
+    el_dorado_layout = call_as(system, ed_headers, "GET", "/warehouse/layout")
+    assert len(el_dorado_layout["lockers"]) == 24
+    assert len(el_dorado_layout["racks"]) == 4
+    assert sum(len(rack["positions"]) for rack in el_dorado_layout["racks"]) == 48
+
+    scheduled = utcnow() + timedelta(hours=3)
+    imported = call_as(system, ed_headers, "POST", "/transport-schedules/import", {
+        "carrier_company_id": "el-dorado",
+        "source_url": "https://www.flotaeldorado.com/pasajes-de-bus",
+        "source_updated_at": utcnow().isoformat(),
+        "authorization_reference": "DEMO-AUTH-TEST",
+        "departures": [{
+            "transport_mode": "terrestre", "vehicle_code": "ED-TEST-1",
+            "external_reference": "DEMO", "origin": "LPZ", "destination": "SCZ",
+            "scheduled_at": scheduled.isoformat(),
+            "estimated_arrival_at": (scheduled + timedelta(hours=9)).isoformat(),
+            "plate": "ED-TEST-1", "max_weight_kg": 100, "max_volume_cm3": 2_000_000,
+        }],
+    }, 200)
+    assert imported["entries_available"] == 1
+    departure = call_as(system, ed_headers, "GET", "/departures?carrier_company_id=el-dorado")[0]
+    assert departure["company_id"] == "el-dorado"
+    second = call_as(system, ed_headers, "POST", "/shipments",
+                     payload(departure["id"], carrier_company_id="el-dorado",
+                             carrier_reference="SHARED-REF-01"), 201)
+    assert second["guide"] != primary["guide"]
+    assert call(system, "GET", f"/shipments/guide/{second['guide']}", status=404)["detail"]
+    assert call(system, "GET", "/shipments/guide/SHARED-REF-01")["guide"] == trans_reference["guide"]
+    assert call_as(system, ed_headers, "GET", "/shipments/guide/SHARED-REF-01")["guide"] == second["guide"]
+
+
+def test_expanding_bank_preserves_existing_reservation_and_reports_capacity(system):
+    trip = new_trip(system)
+    shipment = call(system, "POST", "/shipments", payload(trip), 201)
+    arrive(system, trip)
+    reserved = receive(system, shipment["guide"])
+    original_slot = reserved["slot_code"]
+    start = utcnow()
+    before = call(system, "GET",
+                  f"/sites/BIMODAL/availability?start_at={start.isoformat().replace('+00:00','Z')}&end_at="
+                  f"{(start + timedelta(hours=24)).isoformat().replace('+00:00','Z')}")
+    before_summary = call(system, "GET", "/commercial/summary")
+    assert before["opening_time"] == "06:00:00"
+    expanded = call(system, "POST", "/sites/BIMODAL/banks/expand", {
+        "module_code": "TC-BANK-02", "label": "Ampliación de demo",
+        "small_doors": 2, "medium_doors": 0, "large_doors": 0,
+    }, 201)
+    assert len(expanded["created"]) == 2
+    after_layout = call(system, "GET", "/warehouse/layout")
+    assert len(after_layout["lockers"]) == 26
+    original = next(item for item in after_layout["lockers"] if item["code"] == original_slot)
+    assert original["guide"] == shipment["guide"] and original["state"] == "reservada"
+    after = call(system, "GET",
+                 f"/sites/BIMODAL/availability?start_at={start.isoformat().replace('+00:00','Z')}&end_at="
+                 f"{(start + timedelta(hours=24)).isoformat().replace('+00:00','Z')}")
+    assert after["available_by_size"]["pequeno"] == before["available_by_size"]["pequeno"] + 2
+    summary = call(system, "GET", "/commercial/summary")
+    assert summary["locker_capacity"] == before_summary["locker_capacity"] + 2
+    assert summary["confirmed_reservations"] == before_summary["confirmed_reservations"]
+
+
+def test_shared_bank_shows_occupancy_without_exposing_other_company_data(system):
+    trip = new_trip(system)
+    shipment = call(system, "POST", "/shipments", payload(trip), 201)
+    arrive(system, trip)
+    reserved = receive(system, shipment["guide"])
+    shared_slot = reserved["slot_code"]
+
+    call(system, "POST", "/sites/BIMODAL/access", {"company_id": "el-dorado"}, 201)
+    with system[2].session(write=True) as repo:
+        repo.connection.execute("UPDATE operators SET role='admin' WHERE username='eldorado_envios'")
+    ed_headers = login(system, "eldorado_envios")
+    call_as(system, ed_headers, "POST", "/operators", {
+        "username": "ed_shared_staff", "name": "Operador de sede compartida",
+        "password": "TestPassword123!", "role": "recepcion", "site_code": "BIMODAL",
+    }, 201)
+    shared_headers = login(system, "ed_shared_staff", "TestPassword123!")
+    assert {site["code"] for site in call_as(system, shared_headers, "GET", "/sites")} == {
+        "ELDORADO-BIMODAL", "BIMODAL",
+    }
+    position = call_as(system, shared_headers, "GET", f"/warehouse/positions/{shared_slot}")
+    assert position["position"]["state"] == "ocupada"
+    assert position["position"]["guide"] is None and position["shipment"] is None
+    assert call_as(system, shared_headers, "GET", f"/shipments/guide/{shipment['guide']}",
+                   status=404)["detail"]
+
+
+def test_departure_is_not_schedulable_inside_two_hour_notice_window(system):
+    soon = utcnow() + timedelta(minutes=90)
+    call(system, "POST", "/buses", {
+        "transport_mode": "terrestre", "code": "NOTICE-1", "plate": "NOTICE-1",
+        "max_weight_kg": 100, "max_volume_cm3": 2_000_000,
+    }, 405)
+    call(system, "POST", "/departures", {
+        "bus_id": 1, "origin": "LPZ", "destination": "SCZ",
+        "scheduled_at": soon.isoformat(),
+        "estimated_arrival_at": (soon + timedelta(hours=8)).isoformat(),
+    }, 405)
+    batch = call(system, "POST", "/transport-schedules/import", {
+        "carrier_company_id": "trans-copacabana",
+        "source_url": "https://transcopacabanasa.com.bo/index.php/destinos/carga-encomienda",
+        "source_updated_at": utcnow().isoformat(),
+        "authorization_reference": "DEMO-AUTH-TEST",
+        "departures": [{
+            "transport_mode": "terrestre", "vehicle_code": "NOTICE-1",
+            "external_reference": "NOTICE-90M", "origin": "LPZ", "destination": "SCZ",
+            "scheduled_at": soon.isoformat(),
+            "estimated_arrival_at": (soon + timedelta(hours=8)).isoformat(),
+            "plate": None, "max_weight_kg": 100, "max_volume_cm3": 2_000_000,
+        }],
+    })
+    assert batch["entries_received"] == 1 and batch["entries_available"] == 0
+    stale = utcnow() + timedelta(hours=4)
+    stale_batch = call(system, "POST", "/transport-schedules/import", {
+        "carrier_company_id": "trans-copacabana",
+        "source_url": "https://transcopacabanasa.com.bo/index.php/destinos/carga-encomienda",
+        "source_updated_at": (utcnow() - timedelta(hours=25)).isoformat(),
+        "authorization_reference": "DEMO-AUTH-TEST",
+        "departures": [{
+            "transport_mode": "terrestre", "vehicle_code": "NOTICE-1",
+            "external_reference": "STALE-SOURCE", "origin": "LPZ", "destination": "SCZ",
+            "scheduled_at": stale.isoformat(),
+            "estimated_arrival_at": (stale + timedelta(hours=8)).isoformat(),
+            "max_weight_kg": 100, "max_volume_cm3": 2_000_000,
+        }],
+    })
+    assert stale_batch["entries_received"] == 1 and stale_batch["entries_available"] == 0
+    assert not any(item["external_reference"] == "NOTICE-90M" for item in
+                   call(system, "GET", "/departures?carrier_company_id=trans-copacabana"))
+    assert not any(item["external_reference"] == "STALE-SOURCE" for item in
+                   call(system, "GET", "/departures?carrier_company_id=trans-copacabana"))

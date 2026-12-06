@@ -1,18 +1,19 @@
 import { useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { CalendarClock, MapPin } from 'lucide-react'
-import { ErrorNotice, Heading, Rows, Section } from '../../components/OperationsUI'
+import { Credential, ErrorNotice, Heading, Rows, Section } from '../../components/OperationsUI'
 import { formatDate, invalidateOperations, post, useAction, useQuery } from '../../services/operations'
-import type { OperatorVisit, PickupVisit } from '../../services/operations'
+import type { LockerAppointment, OperatorVisit, PickupVisit, QR } from '../../services/operations'
 
-export function CustomerPickupCode({ guide }: { guide: string }) {
+export function CustomerPickupCode({ guide, kind = 'rack' }: { guide: string; kind?: 'rack' | 'locker' }) {
   const action = useAction()
   const [access, setAccess] = useState<{ guide: string; code: string }>()
   const [copied, setCopied] = useState(false)
-  const path = '/clientes?guia=' + encodeURIComponent(guide)
+  const path = '/clientes?guia=' + encodeURIComponent(guide) + (kind === 'locker' ? '&tipo=locker' : '')
   return <div className="stack">
     <button className="secondary" type="button" disabled={action.busy} onClick={async () => {
-      const result = await action.act(() => post<{ guide: string; code: string }>('/pickup/visits/access-code', { guide }))
+      const endpoint = kind === 'locker' ? '/pickup/locker/access-code' : '/pickup/visits/access-code'
+      const result = await action.act(() => post<{ guide: string; code: string }>(endpoint, { guide }))
       if (result) { setAccess(result); setCopied(false) }
     }}><CalendarClock size={17} /> Mostrar código para programar retiro</button>
     <ErrorNotice message={action.error} />
@@ -60,10 +61,13 @@ export function RackVisitInbox() {
 
 export function ClientPickupPage() {
   const [params] = useSearchParams()
+  const kind = params.get('tipo') === 'locker' ? 'locker' : 'rack'
   const [guide, setGuide] = useState(params.get('guia') ?? '')
   const [code, setCode] = useState('')
   const [access, setAccess] = useState<{ guide: string; code: string }>()
   const [visit, setVisit] = useState<PickupVisit>()
+  const [appointment, setAppointment] = useState<LockerAppointment>()
+  const [credential, setCredential] = useState<QR>()
   const [time, setTime] = useState('')
   const [message, setMessage] = useState('')
   const action = useAction()
@@ -71,19 +75,53 @@ export function ClientPickupPage() {
   return <div className="stack">
     <Heading title="Portal de retiro" icon={<MapPin />} subtitle="Programa tu visita o avisa que llegaste para que ventanilla prepare tu encomienda." />
     <Link className="button secondary" to="/autoservicio">Tengo un QR de casillero</Link>
-    {!access || !visit ? <Section title="Consultar mi encomienda">
+    {!access || (kind === 'rack' ? !visit : !appointment) ? <Section title="Consultar mi encomienda">
       <form className="stack" onSubmit={async (event) => {
         event.preventDefault()
         const credentials = { guide: guide.trim().toUpperCase(), code: code.trim() }
-        const result = await action.act(() => post<PickupVisit>('/customer/pickup/access', credentials))
-        if (result) { setAccess(credentials); setVisit(result); setCode('') }
+        if (kind === 'locker') {
+          const result = await action.act(() => post<LockerAppointment>('/customer/locker/appointment', credentials))
+          if (result) { setAccess(credentials); setAppointment(result); setCode('') }
+        } else {
+          const result = await action.act(() => post<PickupVisit>('/customer/pickup/access', credentials))
+          if (result) { setAccess(credentials); setVisit(result); setCode('') }
+        }
       }}>
         <label>Número de guía<input value={guide} onChange={(event) => setGuide(event.target.value)} maxLength={60} required /></label>
         <label>Código privado de retiro<input type="password" autoComplete="off" value={code} onChange={(event) => setCode(event.target.value)} maxLength={32} minLength={32} required /></label>
         <p className="muted">Solicita el código privado al operador de la empresa.</p>
         <button className="primary" disabled={action.busy}>Consultar</button>
       </form>
-    </Section> : <Section title="Retiro en ventanilla">
+    </Section> : kind === 'locker' && appointment ? <Section title="Cita de retiro en casillero">
+      <Rows entries={[
+        ['Guía', appointment.guide], ['Casillero', appointment.slot_code],
+        ['Estado de la cita', appointment.status === 'requires_appointment' ? 'Sin cita · programa una hora' : appointment.status],
+        ['Hora programada (Bolivia)', formatDate(appointment.scheduled_at)],
+        ['QR válido hasta', formatDate(appointment.expires_at)],
+        ['Ventana', '24 horas desde la hora programada'],
+      ]} />
+      {appointment.status === 'expired' && <p className="banner warning">La cita venció. Contacta a la empresa para que traslade el paquete al rack antes de reservar otra cita.</p>}
+      {appointment.status !== 'expired' && <form className="inline-form" onSubmit={async (event) => {
+        event.preventDefault()
+        if (!access) return
+        const result = await action.act(() => post<LockerAppointment>('/customer/locker/schedule', {
+          ...access, scheduled_at: time + ':00-04:00',
+        }))
+        if (result) {
+          setAppointment(result)
+          setCredential(result.credential ?? undefined)
+          setMessage('Cita registrada. La consulta no consume el QR ni libera el casillero.')
+          invalidateOperations()
+        }
+      }}>
+        <label>Fecha y hora de retiro (Bolivia)<input type="datetime-local" value={time} onChange={(event) => setTime(event.target.value)} required /></label>
+        <button className="secondary" disabled={action.busy}>Programar o cambiar cita</button>
+      </form>}
+      {credential && <Credential credential={credential} onClose={() => setCredential(undefined)} />}
+      <button className="secondary" type="button" onClick={() => {
+        setAccess(undefined); setAppointment(undefined); setCredential(undefined); setMessage(''); setTime(''); action.setError('')
+      }}>Consultar otra guía</button>
+    </Section> : kind === 'rack' && visit ? <Section title="Retiro en ventanilla">
       <Rows entries={[
         ['Guía', visit.guide], ['Referencia para mostrar al llegar', visit.reference],
         ['Fecha prevista (hora de Bolivia)', formatDate(visit.scheduled_at)],
@@ -106,7 +144,7 @@ export function ClientPickupPage() {
       <button className="secondary" type="button" onClick={() => {
         setAccess(undefined); setVisit(undefined); setMessage(''); setTime(''); action.setError('')
       }}>Consultar otra guía</button>
-    </Section>}
+    </Section> : null}
     {message && <p className="banner success" role="status">{message}</p>}
     <ErrorNotice message={action.error} />
   </div>

@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, time
 from decimal import Decimal
 from typing import Annotated, Literal
 from uuid import UUID
@@ -7,6 +7,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validato
 
 Money = Annotated[Decimal, Field(gt=0, max_digits=14, decimal_places=2)]
 Dimension = Annotated[float, Field(gt=0, le=5000)]
+Weight = Annotated[float, Field(gt=0)]
 Code = Annotated[str, Field(pattern=r"^[A-Z0-9-]{1,20}$")]
 Guide = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{1,60}$")]
 Method = Literal["efectivo", "transferencia", "tarjeta_simulada"]
@@ -35,26 +36,36 @@ class Person(Form):
         return value.upper()
 
 
+TransportMode = Literal["terrestre", "aereo"]
+
+
 class TransportRequest(Form):
+    transport_mode: TransportMode = "terrestre"
+    carrier_company_id: str | None = Field(default=None, min_length=2, max_length=60)
     origin: Code
     destination: Code
     width_cm: Dimension
     height_cm: Dimension
     depth_cm: Dimension
-    weight_kg: Dimension
+    weight_kg: Weight
 
 
 class Shipment(TransportRequest):
     sender: Person
     recipient: Person
     pieces: int = Field(default=1, ge=1, le=100)
+    service_type: Literal["encomienda", "carga"] = "encomienda"
+    is_moving: bool = False
+    carrier_reference: str | None = Field(default=None, max_length=100)
+    corporate_account_code: str | None = Field(default=None, min_length=2, max_length=40)
     description: str = Field(min_length=1, max_length=500)
     fragile: bool = False
     special_conditions: bool = False
     authorized: bool = False
     can_rotate: bool = False
-    mode: Literal["prepago", "por_pagar"]
-    amount: Money
+    mode: Literal["prepago", "por_pagar", "cuenta_corporativa"]
+    amount: Money | None = None
+    expected_quote: Money | None = None
     confirm_payment: bool = False
     payment_method: Method = "efectivo"
     departure_id: int | None = Field(default=None, gt=0)
@@ -62,8 +73,14 @@ class Shipment(TransportRequest):
 
     @model_validator(mode="after")
     def validate_payment(self):
+        if self.amount is not None and self.expected_quote is not None:
+            raise ValueError("Elige cotización automática o importe manual.")
         if self.mode == "por_pagar" and self.confirm_payment:
             raise ValueError("La modalidad por pagar se cobra al retirar.")
+        if self.mode == "cuenta_corporativa" and not self.corporate_account_code:
+            raise ValueError("Selecciona una cuenta corporativa activa.")
+        if self.mode != "cuenta_corporativa" and self.corporate_account_code:
+            raise ValueError("La cuenta corporativa solo aplica a esa modalidad de pago.")
         return self
 
 
@@ -77,7 +94,9 @@ class ShipmentChange(Form):
     width: Dimension | None = None
     height: Dimension | None = None
     depth: Dimension | None = None
-    weight: Dimension | None = None
+    weight: Weight | None = None
+    service_type: Literal["encomienda", "carga"] | None = None
+    is_moving: bool | None = None
     pieces: int | None = Field(default=None, ge=1, le=100)
     fragile: bool | None = None
     special_conditions: bool | None = None
@@ -86,17 +105,20 @@ class ShipmentChange(Form):
 
 
 class Bus(Form):
+    transport_mode: TransportMode = "terrestre"
     code: Code
     plate: Code
-    max_weight_kg: Dimension
+    max_weight_kg: Weight
     max_volume_cm3: float = Field(gt=0, le=1_000_000_000)
     enabled: bool = True
     notes: str | None = Field(default=None, max_length=300)
+    website_url: str | None = Field(default=None, pattern=r"^https://[^\s]+$", max_length=300)
 
 
 class BusChange(Form):
     enabled: bool | None = None
-    max_weight_kg: Dimension | None = None
+    max_weight_kg: Weight | None = None
+    plate: Code | None = None
     max_volume_cm3: float | None = Field(default=None, gt=0, le=1_000_000_000)
     notes: str | None = Field(default=None, max_length=300)
 
@@ -108,6 +130,8 @@ class Departure(Form):
     scheduled_at: AwareDatetime
     estimated_arrival_at: AwareDatetime
     parcel_limit: int = Field(default=40, gt=0, le=1000)
+    source_url: str | None = Field(default=None, pattern=r"^https://[^\s]+$", max_length=300)
+    external_reference: str | None = Field(default=None, max_length=100)
 
     @model_validator(mode="after")
     def validate_route(self):
@@ -116,12 +140,56 @@ class Departure(Form):
         return self
 
 
-class Scan(Form):
-    value: str = Field(min_length=1, max_length=100)
+class ImportedDeparture(Form):
+    transport_mode: TransportMode
+    vehicle_code: Code
+    external_reference: str = Field(min_length=1, max_length=100)
+    origin: Code
+    destination: Code
+    scheduled_at: AwareDatetime
+    estimated_arrival_at: AwareDatetime
+    plate: Code | None = None
+    max_weight_kg: Weight | None = None
+    max_volume_cm3: float | None = Field(default=None, gt=0, le=1_000_000_000)
+    parcel_limit: int | None = Field(default=None, gt=0, le=1000)
+
+    @model_validator(mode="after")
+    def valid_schedule(self):
+        if self.origin == self.destination or self.estimated_arrival_at <= self.scheduled_at:
+            raise ValueError("La ruta debe conectar dos ciudades y llegar después de la salida.")
+        if (self.max_weight_kg is None) != (self.max_volume_cm3 is None):
+            raise ValueError("Confirma el peso y volumen máximo juntos o déjalos pendientes.")
+        return self
+
+
+class ScheduleImport(Form):
+    carrier_company_id: str = Field(min_length=2, max_length=60)
+    source_url: str = Field(pattern=r"^https://[^\s]+$", max_length=300)
+    source_updated_at: AwareDatetime
+    authorization_reference: str = Field(min_length=3, max_length=120)
+    departures: list[ImportedDeparture] = Field(min_length=1, max_length=1000)
+
+
+class CorporateAccountCreate(Form):
+    code: str = Field(pattern=r"^[A-Z0-9-]{2,40}$")
+    name: str = Field(min_length=2, max_length=120)
+    locker_eligible: bool = False
 
 
 class ParcelRef(Form):
     guide: Guide
+
+
+class LockerAppointmentAccess(ParcelRef):
+    code: str = Field(pattern=r"^[A-Fa-f0-9]{32}$")
+
+
+class LockerAppointmentRequest(LockerAppointmentAccess):
+    scheduled_at: AwareDatetime
+
+
+class Scan(Form):
+    value: str = Field(min_length=1, max_length=100)
 
 
 class Verification(ParcelRef):
@@ -143,6 +211,7 @@ class Reservation(ParcelRef):
 
 
 class Deposit(ParcelRef):
+    locker_pickup_at: AwareDatetime | None = None
     present: bool
     closed: bool
 
@@ -225,3 +294,65 @@ class Trace(Form):
     arrived_at: datetime | None
     available_at: datetime | None
     picked_up_at: datetime | None
+
+
+class SiteChange(Form):
+    label: str | None = Field(default=None, min_length=2, max_length=120)
+    opening_time: time | None = None
+    closing_time: time | None = None
+    pickup_window_hours: int | None = Field(default=None, ge=1, le=168)
+    website_url: str | None = Field(default=None, pattern=r"^https://[^\s]+$", max_length=300)
+    active: bool | None = None
+
+
+class SiteCreate(Form):
+    code: Code
+    label: str = Field(min_length=2, max_length=120)
+    city: Code
+    site_type: Literal["terminal", "airport", "other"] = "terminal"
+    opening_time: time = time(6)
+    closing_time: time = time(22)
+    pickup_window_hours: int = Field(default=24, ge=1, le=168)
+    website_url: str | None = Field(default=None, pattern=r"^https://[^\s]+$", max_length=300)
+
+    @model_validator(mode="after")
+    def valid_hours(self):
+        if self.opening_time >= self.closing_time:
+            raise ValueError("La hora de cierre debe ser posterior a la apertura.")
+        return self
+
+
+class SiteCompanyAccess(Form):
+    company_id: str = Field(min_length=2, max_length=60)
+
+
+class OperatorCreate(Form):
+    username: str = Field(min_length=3, max_length=60, pattern=r"^[a-z0-9._-]+$")
+    name: str = Field(min_length=2, max_length=120)
+    password: str = Field(min_length=12, max_length=256)
+    role: Literal["envios", "recepcion", "ventanilla"]
+    site_code: Code
+
+
+class BankExpansion(Form):
+    module_code: Code
+    label: str = Field(min_length=2, max_length=120)
+    small_doors: int = Field(default=0, ge=0, le=100)
+    medium_doors: int = Field(default=0, ge=0, le=100)
+    large_doors: int = Field(default=0, ge=0, le=100)
+
+    @model_validator(mode="after")
+    def require_doors(self):
+        if self.small_doors + self.medium_doors + self.large_doors == 0:
+            raise ValueError("Configura al menos una puerta.")
+        return self
+
+
+class Contract(Form):
+    company_id: str = Field(min_length=2, max_length=60)
+    site_code: Code
+    modality: Literal["dedicated_monthly", "shared_monthly"]
+    contracted_capacity: int = Field(gt=0, le=10000)
+    monthly_fee: Decimal = Field(ge=0, max_digits=12, decimal_places=2)
+    setup_fee: Decimal = Field(default=Decimal("0"), ge=0, max_digits=12, decimal_places=2)
+    pickup_fee: Decimal = Field(default=Decimal("0"), ge=0, max_digits=12, decimal_places=2)

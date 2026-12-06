@@ -1,0 +1,1 @@
+ALTER TABLE parcels ADD COLUMN IF NOT EXISTS locker_pickup_at TIMESTAMPTZ;

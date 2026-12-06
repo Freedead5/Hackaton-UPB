@@ -15,7 +15,7 @@ from app.application.warehouse import OperationError
 from app.application.notifications import Notifications
 from app.infrastructure.operations_store import OperationsStore
 from app.infrastructure.postgres_warehouse import Database
-from app.presentation.api import pickup_visit_routes, simulation_routes, storage_routes, transport_routes
+from app.presentation.api import b2b_routes, pickup_visit_routes, simulation_routes, storage_routes, transport_routes
 from app.seed import seed
 
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
@@ -30,6 +30,7 @@ def create_app(database_url: str | None = None, demo_inventory: str | None = Non
 
     def check():
         with database.session(write=True) as repository:
+            repository.connection.execute("SELECT set_config('smartlocker.global_admin','on',true)")
             store = OperationsStore(repository.connection)
             Notifications(store).check()
             for door in store.all("""
@@ -65,7 +66,7 @@ def create_app(database_url: str | None = None, demo_inventory: str | None = Non
     application = FastAPI(title="SmartLocker Bimodal", version="0.2.0", lifespan=lifespan)
     application.state.database = database
     application.state.secret = os.getenv("SMARTLOCKER_SECRET") or os.getenv("SMARTLOCKER_PIN_SECRET") or secrets.token_urlsafe(48)
-    application.state.load_minutes = max(1, int(os.getenv("SMARTLOCKER_LOADING_MINUTES", "15")))
+    application.state.load_minutes = max(120, int(os.getenv("SMARTLOCKER_LOADING_MINUTES", "120")))
     application.state.qr_minutes = max(1, int(os.getenv("SMARTLOCKER_QR_MINUTES", "10")))
     application.state.simulated = simulated
     application.add_middleware(
@@ -97,7 +98,10 @@ def create_app(database_url: str | None = None, demo_inventory: str | None = Non
         database.ping()
         return {"status": "ok", "database": "postgresql", "mode": "simulation" if simulated else "operational"}
 
-    for router in (transport_routes.router, storage_routes.router, pickup_visit_routes.router, simulation_routes.router):
+    for router in (
+        transport_routes.router, storage_routes.router, pickup_visit_routes.router,
+        simulation_routes.router, b2b_routes.router,
+    ):
         application.include_router(router, prefix="/api/v1")
     return application
 

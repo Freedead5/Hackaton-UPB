@@ -1,7 +1,10 @@
 from psycopg import sql
 
 PARCEL = """
-SELECT p.*, m.mode, COALESCE(m.total,0) AS total, COALESCE(m.paid,0) AS paid,
+SELECT p.*, w.pickup_window_hours, cc.name AS carrier_name,
+    COALESCE(ca.locker_eligible AND ca.active,false) AS corporate_account_eligible,
+    COALESCE(ca.active,false) AS corporate_account_active,
+    m.mode, COALESCE(m.total,0) AS total, COALESCE(m.paid,0) AS paid,
     COALESCE(m.total-m.paid,0) AS balance,
     CASE WHEN m.cancelled THEN 'anulado' WHEN m.paid=m.total THEN 'pagado'
          WHEN m.paid>0 THEN 'pagado_parcialmente' ELSE 'pendiente' END AS payment_status,
@@ -11,22 +14,30 @@ FROM parcels p LEFT JOIN payments m USING (guide)
 LEFT JOIN people snd ON snd.id=p.sender_id LEFT JOIN people rcp ON rcp.id=p.recipient_id
 LEFT JOIN slots s ON s.code=p.slot_code
 LEFT JOIN departures d ON d.id=p.departure_id LEFT JOIN buses b ON b.id=d.bus_id
+LEFT JOIN warehouses w ON w.code=p.site_code
+LEFT JOIN companies cc ON cc.id=p.carrier_company_id
+LEFT JOIN corporate_accounts ca ON ca.company_id=p.company_id AND ca.code=p.corporate_account_code
 """
 
 TRIP = """
-SELECT d.*, b.code AS bus_code, b.plate, b.enabled, b.max_weight_kg, b.max_volume_cm3,
+SELECT d.*, b.transport_mode, b.code AS bus_code, b.plate, b.enabled, b.max_weight_kg, b.max_volume_cm3,
+    b.website_url AS operator_website_url, b.capacity_confirmed, b.plate_confirmed,
+    c.name AS carrier_name,
+    (d.source_kind<>'demo' AND (d.source_updated_at IS NULL OR
+        d.source_updated_at < clock_timestamp()-interval '24 hours')) AS source_stale,
     load.parcel_count, load.weight_used, load.volume_used, d.parcel_limit-load.parcel_count AS spaces
 FROM departures d JOIN buses b ON b.id=d.bus_id
+JOIN companies c ON c.id=d.company_id
 CROSS JOIN LATERAL (
-    SELECT count(*) AS parcel_count, COALESCE(sum(p.weight),0) AS weight_used,
-        COALESCE(sum(p.volume_cm3),0) AS volume_used
-    FROM parcels p WHERE p.departure_id=d.id AND p.status!='cancelada'
+    SELECT * FROM smartlocker_trip_load(d.id)
 ) load
 """
 
 POSITION = """
 SELECT s.*, w.city, p.guide, p.available_at, p.stored_at, p.status AS parcel_status, m.mode,
-    CASE WHEN NOT s.enabled THEN 'inhabilitada' WHEN p.guide IS NULL THEN 'disponible'
+    CASE WHEN NOT s.enabled THEN 'inhabilitada'
+         WHEN p.guide IS NULL AND NOT smartlocker_slot_free(s.code) THEN 'ocupada'
+         WHEN p.guide IS NULL THEN 'disponible'
          WHEN p.status='pendiente_deposito' THEN 'reservada' ELSE 'ocupada' END AS state
 FROM slots s JOIN warehouses w ON w.code=s.warehouse_code
 LEFT JOIN parcels p ON p.slot_code=s.code AND p.status NOT IN ('entregada','cancelada')
@@ -37,6 +48,7 @@ ACTIVE_RACK_VISITS = """
 FROM pickup_visits v JOIN parcels p USING (guide)
 JOIN slots s ON p.slot_code=s.code
 WHERE p.status='disponible' AND s.kind='rack'
+  AND p.site_code=NULLIF(current_setting('smartlocker.site_code',true),'')
 """
 
 
@@ -52,6 +64,14 @@ class OperationsStore:
 
     def run(self, statement, params=()):
         self.connection.execute(statement, params)
+
+    def tenant(self):
+        return self.one("""
+            SELECT COALESCE(NULLIF(current_setting('smartlocker.company_id', true),''),'trans-copacabana')
+                AS company_id,
+                COALESCE(NULLIF(current_setting('smartlocker.site_code', true),''),'BIMODAL')
+                AS site_code
+        """)
 
     def insert(self, table, values, key="id"):
         statement = sql.SQL("INSERT INTO {} ({}) VALUES ({}) RETURNING {}").format(
@@ -76,9 +96,10 @@ class OperationsStore:
 
     def save_person(self, data):
         return self.one("""
-            INSERT INTO people (full_name,identity_number,complement,phone,email)
-            VALUES (%(full_name)s,%(identity_number)s,%(complement)s,%(phone)s,%(email)s)
-            ON CONFLICT (identity_number,complement) DO UPDATE SET
+            INSERT INTO people (full_name,identity_number,complement,phone,email,company_id)
+            VALUES (%(full_name)s,%(identity_number)s,%(complement)s,%(phone)s,%(email)s,
+                COALESCE(NULLIF(current_setting('smartlocker.company_id', true),''),'trans-copacabana'))
+            ON CONFLICT (company_id,identity_number,complement) DO UPDATE SET
                 full_name=excluded.full_name,phone=excluded.phone,email=COALESCE(excluded.email,people.email)
             RETURNING id
         """, data)["id"]
@@ -97,14 +118,20 @@ class OperationsStore:
         return self.all("SELECT * FROM destinations ORDER BY name")
 
     def parcel(self, key):
-        field = "p.id" if isinstance(key, int) else "p.guide"
-        return self.one(PARCEL + " WHERE " + field + "=%s", (key,))
+        if isinstance(key, int):
+            return self.one(PARCEL + " WHERE p.id=%s", (key,))
+        return self.one(PARCEL + """
+            WHERE p.guide=%s OR
+              (p.carrier_reference=%s AND p.company_id=smartlocker_company_id())
+            ORDER BY CASE WHEN p.guide=%s THEN 0 ELSE 1 END LIMIT 1
+        """, (key, key, key))
 
     def parcels(self, query="", status=None, limit=100, offset=0, stage=None):
         pattern = "%" + query + "%"
         return self.all(PARCEL + """
             WHERE (%s::text IS NULL OR p.status=%s)
-            AND (p.guide ILIKE %s OR COALESCE(rcp.full_name,'') ILIKE %s OR COALESCE(snd.full_name,'') ILIKE %s)
+            AND (p.guide ILIKE %s OR COALESCE(p.carrier_reference,'') ILIKE %s
+                 OR COALESCE(rcp.full_name,'') ILIKE %s OR COALESCE(snd.full_name,'') ILIKE %s)
             AND CASE %s::text
                 WHEN 'transport' THEN p.status IN ('pendiente_transporte','asignada_bus','en_carga','en_transito')
                 WHEN 'reception' THEN p.status IN ('pendiente_transporte','asignada_bus','en_carga','en_transito',
@@ -113,7 +140,7 @@ class OperationsStore:
                 WHEN 'pickup' THEN p.status IN ('disponible','retiro_en_proceso','entregada')
                 ELSE TRUE END
             ORDER BY p.registered_at DESC, p.id DESC LIMIT %s OFFSET %s
-        """, (status, status, pattern, pattern, pattern, stage, limit, offset))
+        """, (status, status, pattern, pattern, pattern, pattern, stage, limit, offset))
 
     def pickup_visit(self, guide):
         return self.one("SELECT * FROM pickup_visits WHERE guide=%s", (guide,))
@@ -140,28 +167,47 @@ class OperationsStore:
     def trip(self, key):
         return self.one(TRIP + " WHERE d.id=%s", (key,))
 
-    def trips(self, origin=None, destination=None, status=None, limit=100, offset=0):
+    def trips(self, origin=None, destination=None, status=None, limit=100, offset=0,
+              company_id=None, transport_mode=None, available_after=None, available_only=False):
         return self.all(TRIP + """
             WHERE (%s::text IS NULL OR d.origin=%s) AND (%s::text IS NULL OR d.destination=%s)
             AND (%s::text IS NULL OR d.status=%s)
+            AND (%s::text IS NULL OR d.company_id=%s)
+            AND (%s::text IS NULL OR b.transport_mode=%s)
+            AND (%s::timestamptz IS NULL OR d.scheduled_at >= %s)
+            AND (NOT %s OR (
+                b.enabled AND b.capacity_confirmed AND d.status IN ('programada','en_carga')
+                AND d.source_kind IN ('demo','operator_import','official_api')
+                AND (d.source_kind='demo' OR d.source_updated_at >= clock_timestamp()-interval '24 hours')
+            ))
             ORDER BY d.scheduled_at,d.id LIMIT %s OFFSET %s
-        """, (origin, origin, destination, destination, status, status, limit, offset))
+        """, (origin, origin, destination, destination, status, status,
+              company_id, company_id, transport_mode, transport_mode,
+              available_after, available_after, available_only, limit, offset))
 
     def trip_parcels(self, key):
         return self.all(PARCEL + " WHERE p.departure_id=%s ORDER BY p.guide", (key,))
 
-    def positions(self, code=None):
-        return self.all(POSITION + " WHERE (%s::text IS NULL OR s.code=%s) ORDER BY s.code", (code, code))
+    def positions(self, code=None, site_code=None):
+        site_code = site_code or self.tenant()["site_code"]
+        return self.all(POSITION + """
+            WHERE (%s::text IS NULL OR s.code=%s) AND s.warehouse_code=%s ORDER BY s.code
+        """, (code, code, site_code))
 
-    def layout(self):
-        racks = self.all("SELECT * FROM racks ORDER BY code")
-        positions = self.positions()
+    def layout(self, site_code=None):
+        site_code = site_code or self.tenant()["site_code"]
+        racks = self.all("SELECT * FROM racks WHERE warehouse_code=%s ORDER BY code", (site_code,))
+        positions = self.positions(site_code=site_code)
         for rack in racks:
             rack["positions"] = [p for p in positions if p["rack_code"] == rack["code"]]
         return {"racks": racks, "lockers": [p for p in positions if p["kind"] == "casillero"]}
 
     def queue(self):
-        return self.all(PARCEL + " WHERE p.status='espera_espacio' ORDER BY p.received_at,p.id")
+        return self.all(PARCEL + """
+            WHERE p.status='espera_espacio'
+              AND p.site_code=NULLIF(current_setting('smartlocker.site_code',true),'')
+            ORDER BY p.received_at,p.id
+        """)
 
     def history(self, guide):
         return self.all("""
@@ -169,10 +215,12 @@ class OperationsStore:
             LEFT JOIN operators o ON o.id=e.operator_id WHERE guide=%s ORDER BY e.id
         """, (guide,))
 
-    def event(self, guide, kind, actor=None, before=None, after=None, old_slot=None, slot=None, notes=None):
+    def event(self, guide, kind, actor=None, before=None, after=None, old_slot=None, slot=None, notes=None,
+              actor_kind="operador"):
         self.insert("parcel_events", {
             "guide": guide, "kind": kind, "operator_id": actor, "previous_state": before,
             "next_state": after, "previous_slot": old_slot, "slot_code": slot, "notes": notes,
+            "actor_kind": actor_kind,
         })
 
     def alert_list(self, pending=False, limit=100, offset=0):
@@ -245,4 +293,15 @@ class OperationsStore:
             SELECT SUM(p.volume_cm3)/NULLIF(SUM(s.width*s.height*s.depth),0) AS ratio
             FROM parcels p JOIN slots s ON s.code=p.slot_code
         """ + clean + " AND p.status<>'pendiente_deposito'")["ratio"]
+        flow["by_transport_mode"] = self.all("""
+            SELECT transport_mode, count(*) AS shipments,
+                count(*) FILTER (WHERE pickup_mode='autonomo') AS autonomous,
+                count(*) FILTER (WHERE pickup_mode='asistido') AS assisted,
+                avg(EXTRACT(EPOCH FROM (cargo_released_at-arrived_at))/60) AS mean_release_minutes,
+                avg(EXTRACT(EPOCH FROM (available_at-arrived_at))/60) AS mean_arrival_to_available_minutes
+            FROM parcels
+            WHERE status <> 'cancelada'
+            GROUP BY transport_mode
+            ORDER BY transport_mode
+        """)
         return flow

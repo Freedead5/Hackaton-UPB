@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 80" role="img" aria-labelledby="title">
+  <title id="title">SmartLocker</title>
+  <rect x="5" y="5" width="70" height="70" rx="17" fill="#12344b"/>
+  <path d="M18 18h44v44H18zM40 19v42M19 39h21M47 29h7M47 48h7" fill="none" stroke="#f5f8fb" stroke-linecap="round" stroke-linejoin="round" stroke-width="3"/>
+  <circle cx="34" cy="29" r="2" fill="#55b5a8"/>
+  <path d="m45 51 12-7 12 7-12 7z" fill="#f3a43b"/>
+  <path d="M45 51v12l12 7V58z" fill="#e58d27"/>
+  <path d="m57 58 12-7v12l-12 7z" fill="#f8bd68"/>
+  <path d="m48 41 4-6 6 2m-2-2 3 3-4 2" fill="none" stroke="#55b5a8" stroke-linecap="round" stroke-linejoin="round" stroke-width="3"/>
+</svg>

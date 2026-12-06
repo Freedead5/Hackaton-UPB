@@ -32,6 +32,12 @@ def scan(body: Scan, request: Request, _=Depends(warehouse_staff)):
         return ops.scan(body.value)
 
 
+@router.post("/reception/release-cargo", tags=["Recepción"])
+def release_cargo(body: ParcelRef, request: Request, user=Depends(warehouse_staff)):
+    with operation(request, user, write=True) as ops:
+        return ops.release_cargo(ops.get(body.guide))
+
+
 @router.post("/reception/verify", tags=["Recepción"])
 def verify(body: Verification, request: Request, user=Depends(warehouse_staff)):
     with operation(request, user, write=True) as ops:
@@ -65,7 +71,7 @@ def reserve(body: Reservation, request: Request, user=Depends(warehouse_staff)):
 @router.post("/reception/confirm-storage", tags=["Recepción"])
 def confirm_storage(body: Deposit, request: Request, user=Depends(warehouse_staff)):
     with operation(request, user, write=True) as ops:
-        return with_qr(ops.deposit(ops.get(body.guide), body.present, body.closed))
+        return with_qr(ops.deposit(ops.get(body.guide), body.present, body.closed, body.locker_pickup_at))
 
 
 @router.get("/warehouse/summary", tags=["Almacén"])
@@ -241,7 +247,7 @@ def confirm_pickup(body: PickupConfirmation, request: Request):
 
 def kiosk_action(request, path, body):
     client = request.client.host if request.client else "local"
-    with operation(request, write=True) as ops:
+    with operation(request, write=True, public_access=True) as ops:
         if not ops.meter("qr:" + client):
             return JSONResponse({"detail": "Demasiados intentos. Intenta en un minuto."}, status_code=429)
         if path == "validate-qr":

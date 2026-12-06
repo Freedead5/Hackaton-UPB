@@ -10,7 +10,8 @@ def parcel(**changes):
         "width": 29, "height": 22, "depth": 18, "weight": 2.4, "volume_cm3": 29 * 22 * 18,
         "pieces": 1, "authorized": True, "fragile": False, "special_conditions": False,
         "requires_review": False, "can_rotate": False, "mode": "prepago", "balance": 0,
-        "origin": "LPZ", "destination": "SCZ", **changes,
+        "origin": "LPZ", "destination": "SCZ", "size": "pequeno",
+        "service_type": "encomienda", "is_moving": False, **changes,
     }
 
 

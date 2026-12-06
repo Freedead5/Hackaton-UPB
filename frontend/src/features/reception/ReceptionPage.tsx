@@ -37,7 +37,7 @@ export function ReceptionPage() {
         <button className="secondary" disabled={action.busy}><Search size={18} /> Buscar</button>
       </form>
       <div className="arrival-meta">
-        <div><span>Bus recibido</span><strong>{parcel?.bus_code ?? '—'}</strong></div>
+        <div><span>Transporte recibido</span><strong>{parcel?.bus_code ?? '—'}</strong></div>
         <div><span>Placa</span><strong>{parcel?.plate ?? '—'}</strong></div>
         <div><span>Origen</span><strong>{parcel ? city(parcel.origin) : '—'}</strong></div>
         <div><span>Llegada</span><strong>{formatDate(parcel?.arrived_at)}</strong></div>
@@ -58,8 +58,10 @@ function VerificationPanel({ initial, city, layout }: { initial: Shipment; city:
   const parcel = initial
   const [selected, setSelected] = useState<string | null>(null)
   const [credential, setCredential] = useState<QR>()
+  const [pickupAt, setPickupAt] = useState('')
   const action = useAction()
-  const canAssign = ['recibida_destino', 'espera_espacio'].includes(parcel.status)
+  const awaitingRelease = parcel.transport_mode === 'aereo' && !parcel.cargo_released_at
+  const canAssign = parcel.destination === 'SCZ' && ['recibida_destino', 'espera_espacio'].includes(parcel.status)
   const recommendationQuery = useQuery<Recommendation>(canAssign
     ? '/reception/recommend-position/' + encodeURIComponent(parcel.guide) : null, 6000)
   const recommendation = recommendationQuery.data
@@ -95,6 +97,7 @@ function VerificationPanel({ initial, city, layout }: { initial: Shipment; city:
     }
     const result = await action.act(() => post<ShipmentResult>('/reception/confirm-storage', {
       guide: parcel.guide, present: true, closed: true,
+      locker_pickup_at: parcel.slot_kind === 'casillero' && pickupAt ? pickupAt + ':00-04:00' : null,
     }))
     if (!result) return
     invalidateOperations()
@@ -103,6 +106,10 @@ function VerificationPanel({ initial, city, layout }: { initial: Shipment; city:
 
   return <div className="fields two reception-grid">
     <div className="stack">
+      {isReserved && parcel.slot_kind === 'casillero' && <Section title="Reserva de casillero">
+        <label>Inicio del retiro (hora de Bolivia)<input type="datetime-local" value={pickupAt} onChange={(event) => setPickupAt(event.target.value)} /></label>
+        <p className="muted">La reserva dura 24 h. Si dejas el horario vacío, empieza al confirmar el depósito.</p>
+      </Section>}
       <Section title="Información de la encomienda" icon={<Box />}>
         <div className="receipt-info"><QRImage id={parcel.id} /><Rows entries={[
           ['Guía', parcel.guide], ['Remitente', parcel.sender_name], ['Destinatario', parcel.recipient_name],
@@ -111,8 +118,15 @@ function VerificationPanel({ initial, city, layout }: { initial: Shipment; city:
         ]} /></div>
       </Section>
       <Section title="Verificación de la encomienda" icon={<ClipboardCheck />}>
+        {parcel.destination !== 'SCZ' && <p className="banner info">Destino sin almacén en el piloto de Santa Cruz de la Sierra.</p>}
+        {awaitingRelease && <p className="banner info">Carga aérea pendiente de liberación.</p>}
+        {awaitingRelease && parcel.arrived_at && <button type="button" className="primary" disabled={action.busy} onClick={async () => {
+          const result = await action.act(() => post('/reception/release-cargo', { guide: parcel.guide }))
+          if (result) invalidateOperations()
+        }}>Confirmar liberación de carga</button>}
+        {parcel.cargo_released_at && <p>Carga liberada el {formatDate(parcel.cargo_released_at)}</p>}
         <form onSubmit={verify}>
-          <fieldset disabled={!canVerify || action.busy}>
+          <fieldset disabled={!canVerify || awaitingRelease || action.busy}>
             <div className="fields four">
               {([['width', 'Ancho'], ['height', 'Alto'], ['depth', 'Fondo'], ['weight', 'Peso kg']] as const).map(([key, label]) => <label key={key}>{label}<input name={key} type="number" min=".01" step="any" defaultValue={parcel[key]} required /></label>)}
             </div>
@@ -154,6 +168,8 @@ function VerificationPanel({ initial, city, layout }: { initial: Shipment; city:
         <Send size={17} /> {isReserved ? 'Confirmar almacenamiento y notificar' : choice ? 'Reservar posición' : 'Enviar a cola de espera'}
       </button>}
       {parcel.status === 'disponible' && parcel.slot_kind === 'rack' && <CustomerPickupCode key={parcel.guide} guide={parcel.guide} />}
+      {parcel.status === 'disponible' && parcel.slot_kind === 'casillero' &&
+        <CustomerPickupCode key={parcel.guide} guide={parcel.guide} kind="locker" />}
       {credential && <Credential credential={credential} onClose={() => setCredential(undefined)} />}
     </Section>
   </div>

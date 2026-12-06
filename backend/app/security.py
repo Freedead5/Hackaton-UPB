@@ -39,10 +39,11 @@ def operator(request: Request, credential: HTTPAuthorizationCredentials | None =
         raise unauthorized from None
     with request.app.state.database.session() as repository:
         user = repository.connection.execute("""
-            SELECT id,username,name,role FROM operators WHERE id=%s AND enabled
+            SELECT id,username,name,role,company_id,site_code FROM operators WHERE id=%s AND enabled
         """, (user_id,)).fetchone()
     if not user:
         raise unauthorized
+    request.state.operator_user = user
     return user
 
 

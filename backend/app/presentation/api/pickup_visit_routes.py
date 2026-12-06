@@ -1,13 +1,18 @@
 from datetime import datetime
+from base64 import b64encode
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 from pydantic import AwareDatetime, Field
 
 from app.application.pickup_visits import PickupVisits
+from app.application.storage import qr_png
 from app.application.warehouse import OperationError
+from app.domain.logistics import utcnow
 from app.presentation.api.dependencies import operation
-from app.presentation.api.operations_schemas import ParcelRef
+from app.presentation.api.operations_schemas import (
+    LockerAppointmentAccess, LockerAppointmentRequest, ParcelRef,
+)
 from app.security import operator, require
 
 router = APIRouter(tags=["Citas de retiro"])
@@ -54,6 +59,70 @@ def access_code(body: ParcelRef, request: Request, user=Depends(staff)):
         return JSONResponse({"guide": guide, "code": visits.access_code(guide)}, headers={"Cache-Control": "no-store"})
 
 
+@router.post("/pickup/locker/access-code")
+def locker_access_code(body: ParcelRef, request: Request, user=Depends(staff)):
+    with operation(request, user, write=True) as ops:
+        visits = PickupVisits(ops.store, request.app.state.secret, user["id"])
+        guide = body.guide.upper()
+        if not visits.active_locker_parcel(guide):
+            raise OperationError("El acceso de cita requiere una encomienda elegible en un casillero.", 409)
+        return JSONResponse(
+            {"guide": guide, "code": visits.locker_access_code(guide)},
+            headers={"Cache-Control": "no-store"},
+        )
+
+
+@router.post("/customer/locker/appointment")
+def locker_appointment(body: LockerAppointmentAccess, request: Request):
+    with operation(request, public_access=True) as ops:
+        visits = PickupVisits(ops.store, request.app.state.secret)
+        parcel = visits.authorize_locker(body.guide.upper(), body.code)
+        if not parcel:
+            return JSONResponse({"detail": "Verifica el código y que la encomienda siga disponible en casillero."},
+                                status_code=403)
+        appointment = ops.store.one(
+            "SELECT scheduled_at,expires_at,status FROM locker_appointments WHERE guide=%s",
+            (parcel["guide"],),
+        )
+        status = appointment["status"] if appointment else "requires_appointment"
+        if appointment and status == "scheduled" and appointment["expires_at"] <= utcnow():
+            status = "expired"
+        return {
+            "guide": parcel["guide"], "slot_code": parcel["slot_code"],
+            "status": status,
+            "scheduled_at": appointment["scheduled_at"] if appointment else None,
+            "expires_at": appointment["expires_at"] if appointment else None,
+            "window_hours": 24, "site_code": parcel["site_code"],
+        }
+
+
+@router.post("/customer/locker/schedule")
+def schedule_locker_appointment(body: LockerAppointmentRequest, request: Request):
+    ip = request.client.host if request.client else "local"
+    with operation(request, write=True, public_access=True) as ops:
+        if not ops.meter("locker-appointment:" + ip):
+            return JSONResponse({"detail": "Demasiados intentos. Vuelve a intentar en un minuto."}, status_code=429)
+        visits = PickupVisits(ops.store, request.app.state.secret)
+        parcel = visits.authorize_locker(body.guide.upper(), body.code)
+        if not parcel:
+            return JSONResponse({"detail": "Verifica el código y que la encomienda siga disponible en casillero."},
+                                status_code=403)
+        ops.store.run("SELECT set_config('smartlocker.public_access','off',true)")
+        ops.store.run("SELECT set_config('smartlocker.company_id',%s,true)", (parcel["company_id"],))
+        ops.store.run("SELECT set_config('smartlocker.site_code',%s,true)", (parcel["site_code"],))
+        result = ops.schedule_locker_appointment(parcel, body.scheduled_at)
+        credential = result["credential"]
+        if credential:
+            credential["image"] = "data:image/png;base64," + b64encode(qr_png(credential["token"])).decode()
+        appointment = result["appointment"]
+        return {
+            "guide": parcel["guide"], "slot_code": appointment["slot_code"],
+            "status": appointment["status"], "scheduled_at": appointment["scheduled_at"],
+            "expires_at": appointment["expires_at"], "window_hours": 24,
+            "credential": credential,
+        }
+
+
 @router.post("/pickup/visits/acknowledge")
 def acknowledge(body: ParcelRef, request: Request, user=Depends(staff)):
     with operation(request, user, write=True) as ops:
@@ -78,7 +147,7 @@ def arrive(body: ClientAccess, request: Request):
 def client_action(body, request, scheduled_at: datetime | None = None, arrival=False):
     guide = body.guide.upper()
     ip = request.client.host if request.client else "local"
-    with operation(request, write=True) as ops:
+    with operation(request, write=True, public_access=True) as ops:
         if not ops.meter("rack-visit:" + ip):
             return JSONResponse({"detail": "Demasiados intentos. Vuelve a intentar en un minuto."}, status_code=429)
         visits = PickupVisits(ops.store, request.app.state.secret)

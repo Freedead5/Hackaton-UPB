@@ -43,8 +43,14 @@ def classify(parcel):
 
 
 def eligible(parcel):
+    payment_authorized = (
+        (parcel["mode"] == "prepago" and parcel["balance"] == 0)
+        or (parcel["mode"] == "cuenta_corporativa" and parcel.get("corporate_account_eligible", False))
+    )
     return (
-        parcel["mode"] == "prepago" and parcel["balance"] == 0 and parcel["pieces"] == 1
+        payment_authorized and parcel["weight"] < 30 and parcel["size"] != "grande"
+        and parcel.get("service_type", "encomienda") == "encomienda"
+        and not parcel.get("is_moving", False) and parcel["pieces"] == 1
         and parcel["authorized"] and not any(parcel[key] for key in (
             "fragile", "special_conditions", "requires_review",
         ))
@@ -97,6 +103,8 @@ def suitable_departures(departures, parcel, earliest, current_departure=None):
         if not trip["enabled"] or trip["status"] not in SENDABLE or trip["scheduled_at"] < earliest:
             continue
         if (trip["origin"], trip["destination"]) != (parcel["origin"], parcel["destination"]):
+            continue
+        if trip.get("transport_mode", "terrestre") != parcel.get("transport_mode", "terrestre"):
             continue
         current = current_departure == trip["id"]
         weight = 0 if current else parcel["weight"]

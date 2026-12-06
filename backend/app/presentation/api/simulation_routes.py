@@ -41,6 +41,7 @@ def safe_inventory(ops):
         "size", "mode", "paid", "balance", "fragile", "authorized", "special_conditions",
         "slot_code", "status", "origin", "destination", "registered_at", "arrived_at",
         "received_at", "stored_at", "available_at", "picked_up_at", "pickup_mode",
+        "transport_mode", "cargo_released_at", "locker_pickup_at",
     )
     rows = ops.store.all("SELECT id FROM parcels ORDER BY id")
     return [{key: parcel[key] for key in keys} for parcel in (ops.get(row["id"]) for row in rows)]

@@ -67,7 +67,11 @@ button:disabled { opacity: .55; cursor: default; }
 
 .app-layout { display: grid; grid-template-columns: var(--sidebar) minmax(0, 1fr); grid-template-rows: 68px 1fr; min-height: 100vh; }
 .brand-area { grid-column: 1; grid-row: 1; display: flex; align-items: center; padding: .8rem 1rem; background: #fff; border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); }
-.brand { display: block; width: 100%; max-width: 183px; height: auto; }
+.brand { display: inline-flex; align-items: center; gap: .55rem; width: max-content; max-width: 100%; text-align: left; line-height: 1.12; }
+.brand img { width: 2rem; height: 2rem; flex: none; display: block; }
+.brand strong, .brand small { display: block; }
+.brand strong { font-size: 1.1rem; }
+.brand small { margin-top: .2rem; font-size: .78rem; }
 .topbar { grid-column: 2; grid-row: 1; display: flex; align-items: center; justify-content: flex-end; gap: 1.15rem; min-width: 0; padding: 0 1.2rem; background: #fff; border-bottom: 1px solid var(--line); }
 .global-search { display: flex; align-items: center; gap: .3rem; max-width: 43rem; width: 52%; padding: 0 .6rem; background: #fbfcfd; border: 1px solid #c8ced6; border-radius: .5rem; }
 .global-search input { border: 0; background: transparent; }
@@ -135,7 +139,7 @@ button:disabled { opacity: .55; cursor: default; }
 .receipt-panel .panel-title { background: transparent; }
 .receipt-panel .panel-title svg { color: var(--red); }
 .receipt { display: grid; gap: .62rem; background: #fff; padding: 1rem; border: 1px solid #e8e5e7; box-shadow: 0 4px 10px #30232812; border-radius: .4rem; }
-.receipt-logo { width: 150px; max-width: 95%; justify-self: center; }
+.receipt-logo { justify-self: center; }
 .receipt h3 { text-align: center; font-size: 1.05rem; letter-spacing: .04em; }
 .receipt-guide { display: grid; text-align: center; border-radius: .45rem; padding: .48rem; background: #fae7ea; overflow-wrap: anywhere; }
 .receipt-guide strong { font-size: clamp(1.2rem, 2vw, 1.65rem); }
@@ -247,7 +251,6 @@ tr:not(.selected):hover td { background: #f5f7f8; }
   .app-layout { grid-template-columns: 1fr; grid-template-rows: auto auto auto 1fr; }
   .brand-area, .topbar, .sidebar, .work-area { grid-column: 1; grid-row: auto; }
   .brand-area { justify-content: center; padding: .45rem; }
-  .brand-area .brand { width: 130px; }
   .topbar { padding: .35rem .6rem; }
   .account small, .account > svg { display: none; }
   .account { padding-left: .42rem; }

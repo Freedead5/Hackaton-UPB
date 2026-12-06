@@ -1,11 +1,14 @@
+import { Brand } from '../../components/Brand'
 import { useEffect, useState } from 'react'
 import type { FormEvent } from 'react'
 import { Link } from 'react-router-dom'
 import { Barcode, Box, BusFront, CreditCard, FileText, Package, Printer, Send, UserRound } from 'lucide-react'
 import { ErrorNotice, Heading, QRImage, Rows, Section, Status } from '../../components/OperationsUI'
 import { ShipmentDirectory } from '../../components/ShipmentDirectory'
-import { dimensions, formatDate, invalidateOperations, money, paymentMode, post, shipmentLink, useAction, useQuery } from '../../services/operations'
-import type { City, Person, Shipment, Trip } from '../../services/operations'
+import { cityOptions, transportLabels, dimensions, formatDate, invalidateOperations, money, paymentMode, post, shipmentLink, useAction, useQuery } from '../../services/operations'
+import type {
+  City, CorporateAccount, Person, Quote, Shipment, TransportMode, TransportOperator, Trip,
+} from '../../services/operations'
 
 const blanks: Person = { full_name: '', identity_number: '', complement: '', phone: '' }
 type Draft = { width_cm: string; height_cm: string; depth_cm: string; weight_kg: string }
@@ -29,43 +32,71 @@ const physical: [keyof Draft, string][] = [
 
 export function ShipmentsPage() {
   const cities = useQuery<City[]>('/destinations')
+  const company = useQuery<{ id: string }>('/company/current')
+  const accounts = useQuery<CorporateAccount[]>('/corporate-accounts')
+  const [transportMode, setTransportMode] = useState<TransportMode>('terrestre')
+  const carriers = useQuery<TransportOperator[]>(`/transport-operators?mode=${transportMode}`)
   const [sender, setSender] = useState(blanks)
   const [recipient, setRecipient] = useState(blanks)
   const [draft, setDraft] = useState<Draft>(empty)
-  const [origin, setOrigin] = useState('SCZ')
-  const [destination, setDestination] = useState('LPZ')
+  const [origin, setOrigin] = useState('LPZ')
+  const [destination, setDestination] = useState('SCZ')
   const [trip, setTrip] = useState('')
-  const [mode, setMode] = useState<'prepago' | 'por_pagar'>('prepago')
-  const [amount, setAmount] = useState('45')
+  const [mode, setMode] = useState<'prepago' | 'por_pagar' | 'cuenta_corporativa'>('prepago')
+  const [carrierCompanyId, setCarrierCompanyId] = useState('')
+  const [serviceType, setServiceType] = useState<'encomienda' | 'carga'>('encomienda')
+  const [carrierReference, setCarrierReference] = useState('')
   const [saved, setSaved] = useState<Shipment>()
   const [notice, setNotice] = useState('')
-  const [routes, setRoutes] = useState<{ key: string; trips: Trip[]; error?: string }>()
+  const [routes, setRoutes] = useState<{ key: string; trips: Trip[]; quotes?: Quote[]; error?: string }>()
   const action = useAction()
-  const queryKey = JSON.stringify({ origin, destination, width_cm: Number(draft.width_cm), height_cm: Number(draft.height_cm), depth_cm: Number(draft.depth_cm), weight_kg: Number(draft.weight_kg) })
+  const queryKey = JSON.stringify({
+    origin, destination, transport_mode: transportMode, carrier_company_id: carrierCompanyId,
+    width_cm: Number(draft.width_cm), height_cm: Number(draft.height_cm),
+    depth_cm: Number(draft.depth_cm), weight_kg: Number(draft.weight_kg),
+  })
   const routeResult = routes?.key === queryKey ? routes : undefined
+  const quote = routeResult?.quotes?.find((item) => item.transport_mode === transportMode)
   const recommended = routeResult?.trips[0]
   const selectedTrip = routeResult?.trips.find((route) => String(route.id) === trip)
   const cityName = (code: string) => cities.data?.find((city) => city.code === code)?.name ?? code
+  const cargo = serviceType === 'carga' || Number(draft.weight_kg) >= 30
+
+  useEffect(() => {
+    if (!carriers.data) return
+    if (!carriers.data.some((item) => item.id === carrierCompanyId)) {
+      const current = carriers.data.find((item) => item.id === company.data?.id)
+      setCarrierCompanyId((current ?? carriers.data[0])?.id ?? '')
+    }
+  }, [carriers.data, carrierCompanyId, company.data?.id])
 
   useEffect(() => {
     const data = JSON.parse(queryKey)
     if (data.origin === data.destination || physical.some(([key]) => !data[key])) return
+    if (!data.carrier_company_id) return
     let active = true
     const wait = window.setTimeout(() => {
-      post<{ recommended: Trip | null; alternatives: Trip[] }>('/departures/recommend', data)
-        .then(({ recommended, alternatives }) => {
-          if (active) setRoutes({ key: queryKey, trips: recommended ? [recommended, ...alternatives] : [] })
-        }).catch((error: Error) => { if (active) setRoutes({ key: queryKey, trips: [], error: error.message }) })
+      Promise.all([
+        post<{ recommended: Trip | null; alternatives: Trip[] }>('/departures/recommend', data),
+        ...(['terrestre', 'aereo'] as const).map((mode) => post<Quote>('/quotes', { ...data, transport_mode: mode })),
+      ] as const).then(([{ recommended, alternatives }, ...quotes]) => {
+        if (active) setRoutes({ key: queryKey, trips: recommended ? [recommended, ...alternatives] : [], quotes })
+      }).catch((error: Error) => { if (active) setRoutes({ key: queryKey, trips: [], error: error.message }) })
     }, 220)
     return () => { active = false; window.clearTimeout(wait) }
   }, [queryKey])
 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
+    if (!quote) return
     setNotice('')
     const data = new FormData(event.currentTarget)
     const shipment = await action.act(() => post<Shipment>('/shipments', {
-      ...JSON.parse(queryKey), sender, recipient, mode, amount: Number(amount),
+      ...JSON.parse(queryKey), sender, recipient, mode, expected_quote: quote.total,
+      service_type: cargo ? 'carga' : serviceType,
+      is_moving: data.has('is_moving'),
+      carrier_reference: carrierReference.trim() || null,
+      corporate_account_code: mode === 'cuenta_corporativa' ? data.get('corporate_account_code') : null,
       description: data.get('description'), pieces: Number(data.get('pieces')),
       fragile: data.has('fragile'), special_conditions: data.has('special_conditions'),
       authorized: data.has('authorized'), can_rotate: data.has('can_rotate'),
@@ -80,7 +111,7 @@ export function ShipmentsPage() {
   }
 
   return <>
-    <Heading title="Registro de envíos" subtitle="Registra una nueva encomienda para su transporte a otra ciudad." />
+    <Heading title="Registro de encomiendas y carga" subtitle="Clasifica el servicio y vincula la guía a una salida existente, disponible y autorizada." />
     <div className="shipment-layout">
       <form className="shipment-form" onSubmit={save}>
         <div className="fields two"><PersonFields title="Datos del remitente" person={sender} setPerson={setSender} /><PersonFields title="Datos del destinatario" person={recipient} setPerson={setRecipient} /></div>
@@ -88,7 +119,7 @@ export function ShipmentsPage() {
           <Section title="Datos de la encomienda" icon={<Box />}>
             <div className="package-form">
               <div><div className="fields dimensions">{physical.map(([key, label]) => <label key={key}>{label} <em>*</em>
-                <input type="number" required min=".01" max="5000" step="any" value={draft[key]} onChange={(event) => setDraft({ ...draft, [key]: event.target.value })} />
+                <input type="number" required min=".01" max={key === 'weight_kg' ? undefined : 5000} step="any" value={draft[key]} onChange={(event) => setDraft({ ...draft, [key]: event.target.value })} />
               </label>)}<label>Piezas<input name="pieces" type="number" required min="1" max="100" defaultValue={1} /></label></div>
               <label>Descripción del contenido <em>*</em><textarea name="description" required maxLength={500} rows={2} /></label></div>
               <div className="box-preview"><div className="box-model"><span /></div><p>{draft.width_cm || '—'} × {draft.height_cm || '—'} × {draft.depth_cm || '—'} cm</p><small>{draft.weight_kg || '—'} kg</small></div>
@@ -98,20 +129,47 @@ export function ShipmentsPage() {
               <label><input type="checkbox" name="special_conditions" /> Condiciones especiales</label>
               <label><input type="checkbox" name="authorized" /> Autorizar retiro mediante autoservicio</label>
               <label><input type="checkbox" name="can_rotate" /> Permitir rotación durante el almacenamiento</label>
+              <label>Tipo de servicio<select value={serviceType} onChange={(event) => setServiceType(event.target.value as 'encomienda' | 'carga')}>
+                <option value="encomienda">Encomienda · sobres y paquetes livianos/medianos</option>
+                <option value="carga">Carga · mudanza, bulto grande o pesado</option>
+              </select></label>
+              <label><input type="checkbox" name="is_moving" /> Es mudanza (siempre manejo asistido)</label>
+              {cargo && <p className="banner info">Carga: desde 30 kg, mudanzas o bultos grandes. No usa casillero; requiere rack codificado y retiro asistido en horario laboral. Peso sin tope fijo de la aplicación.</p>}
             </div>
           </Section>
           <Section title="Destino y asignación de transporte" icon={<BusFront />}>
             <div className="fields two">
-              <label>Ciudad de origen<select value={origin} onChange={(event) => { setOrigin(event.target.value); setTrip('') }}>{cities.data?.map((city) => <option key={city.code} value={city.code}>{city.name}</option>)}</select></label>
-              <label>Ciudad de destino <em>*</em><select value={destination} onChange={(event) => { setDestination(event.target.value); setTrip('') }}>{cities.data?.map((city) => <option key={city.code} value={city.code}>{city.name}</option>)}</select></label>
+              <label>Origen<select value={origin} onChange={(event) => { setOrigin(event.target.value); setTrip('') }}><optgroup label="Capitales">{cityOptions(cities.data).map((city) => <option key={city.code} value={city.code}>{city.name}</option>)}</optgroup><optgroup label="Provincias de Santa Cruz">{cityOptions(cities.data, true).map((city) => <option key={city.code} value={city.code}>{city.name}</option>)}</optgroup></select></label>
+              <label>Destino <em>*</em><select value={destination} onChange={(event) => { setDestination(event.target.value); setTrip('') }}><optgroup label="Capitales">{cityOptions(cities.data).map((city) => <option key={city.code} value={city.code}>{city.name}</option>)}</optgroup><optgroup label="Provincias de Santa Cruz">{cityOptions(cities.data, true).map((city) => <option key={city.code} value={city.code}>{city.name}</option>)}</optgroup></select></label>
             </div>
+            <label>Modalidad de transporte<select value={transportMode} onChange={(event) => {
+              setTransportMode(event.target.value as TransportMode); setCarrierCompanyId(''); setTrip('')
+            }}>
+              <option value="terrestre">Terrestre</option><option value="aereo">Aéreo</option>
+            </select></label>
+            <label>Empresa transportadora<select value={carrierCompanyId} onChange={(event) => {
+              setCarrierCompanyId(event.target.value); setTrip('')
+            }} required>
+              <option value="">Selecciona una empresa</option>{carriers.data?.map((item) =>
+                <option value={item.id} key={item.id}>{item.name}</option>)}
+            </select></label>
+            <label>Guía o referencia externa de la transportadora<input maxLength={100} value={carrierReference}
+              onChange={(event) => setCarrierReference(event.target.value)} placeholder="Opcional · se buscará dentro de esta empresa" /></label>
+            <ErrorNotice message={carriers.error || accounts.error} />
+            {carriers.data?.find((item) => item.id === carrierCompanyId)?.website_url &&
+              <p className="muted">Fuente: {carriers.data.find((item) => item.id === carrierCompanyId)?.name} ·
+                {' '}<a href={carriers.data.find((item) => item.id === carrierCompanyId)?.website_url ?? undefined} target="_blank" rel="noreferrer">sitio oficial</a></p>}
+            <p className="banner info">{destination === 'SCZ' ? 'Retiro en el almacén piloto de Santa Cruz de la Sierra, Terminal Bimodal.' : 'Este destino se puede registrar para transporte. El almacén piloto atiende Santa Cruz de la Sierra.'}</p>
+            {origin === 'LPZ' && destination === 'SCZ' && <p className="muted">
+              El horario publicado no confirma disponibilidad de carga. Confirma la programación y la capacidad con el operador.
+            </p>}
             <ErrorNotice message={cities.error || routeResult?.error || ''} />
             {recommended ? <div className="transport-recommendation">
               <div className="banner success">Próxima salida compatible</div>
-              <h3><BusFront size={20} /> Bus {recommended.bus_code} <span>{recommended.plate}</span></h3>
-              <Rows entries={[[ 'Salida', formatDate(recommended.scheduled_at)], ['Capacidad disponible', recommended.spaces + ' espacios'], ['Destino', cityName(recommended.destination)]]} />
+              <h3><BusFront size={20} /> {recommended.carrier_name} · {recommended.external_reference ?? recommended.bus_code}</h3>
+              <Rows entries={[[ 'Salida (Bolivia)', formatDate(recommended.scheduled_at)], ['Capacidad disponible', recommended.spaces + ' espacios'], ['Destino', cityName(recommended.destination)]]} />
               <label>Elegir otra salida<select value={selectedTrip?.id ?? ''} onChange={(event) => setTrip(event.target.value)}>
-                <option value="">Recomendación automática</option>{routeResult?.trips.map((route) => <option key={route.id} value={route.id}>Bus {route.bus_code} · {formatDate(route.scheduled_at)}</option>)}
+                <option value="">Recomendación automática</option>{routeResult?.trips.map((route) => <option key={route.id} value={route.id}>{transportMode === 'aereo' ? 'Vuelo' : 'Bus'} {route.bus_code} · {formatDate(route.scheduled_at)}</option>)}
               </select></label>
             </div> : <p className="banner info">{routeResult ? 'Sin salida compatible. El envío quedará pendiente de transporte.' : 'Indica el peso y las dimensiones para consultar salidas.'}</p>}
           </Section>
@@ -119,36 +177,55 @@ export function ShipmentsPage() {
         <div className="fields two">
           <Section title="Modalidad de pago" icon={<CreditCard />}>
             <div className="checks pay-options">
-              <label><input type="radio" name="mode" checked={mode === 'prepago'} onChange={() => setMode('prepago')} /> Prepago</label>
-              <label><input type="radio" name="mode" checked={mode === 'por_pagar'} onChange={() => setMode('por_pagar')} /> Por pagar en ventanilla</label>
+              <label><input type="radio" name="mode" checked={mode === 'prepago'} onChange={() => setMode('prepago')} /> Pago en origen</label>
+              <label><input type="radio" name="mode" checked={mode === 'por_pagar'} onChange={() => setMode('por_pagar')} /> Pago en destino</label>
+              <label><input type="radio" name="mode" checked={mode === 'cuenta_corporativa'} onChange={() => setMode('cuenta_corporativa')} /> Cuenta corporativa</label>
             </div>
+            {mode === 'cuenta_corporativa' && <label>Cuenta empresarial<select name="corporate_account_code" required defaultValue="">
+              <option value="">Selecciona una cuenta activa</option>{accounts.data?.filter((item) => item.active).map((item) =>
+                <option value={item.code} key={item.code}>{item.name}</option>)}
+            </select></label>}
             <div className="fields two">
-              <label>Importe del transporte (Bs)<input type="number" min=".01" step=".01" required value={amount} onChange={(event) => setAmount(event.target.value)} /></label>
+              <label>Importe del transporte (Bs)<input readOnly value={quote?.total ?? ''} placeholder="Completa la ruta y el peso" /></label>
               {mode === 'prepago' && <label>Método<select name="payment_method"><option value="efectivo">Efectivo</option><option value="transferencia">Transferencia manual</option></select></label>}
             </div>
-            {mode === 'prepago' && <label className="check-line"><input type="checkbox" name="confirm_payment" /> Confirmo que el pago se recibió</label>}
+            {quote && <Rows entries={[
+              ...((routeResult?.quotes ?? []).map((item) => [transportLabels[item.transport_mode] + ' · ' + item.source, money(item.total)] as [string, string])),
+              ['Operador de referencia', quote.operator],
+              ['Peso real', quote.weight_kg + ' kg'],
+              ['Peso facturable', quote.billable_kg + ' kg'],
+              ...(quote.volumetric_kg ? [['Peso volumétrico', quote.volumetric_kg + ' kg'] as [string, string]] : []),
+              ['Cálculo', money(quote.base_amount) + ' base + ' + money(quote.per_kg) + '/kg'],
+              ['Mínimo', money(quote.minimum)],
+            ]} />}
+            {mode === 'prepago' && <label className="check-line"><input type="checkbox" name="confirm_payment" /> Confirmo que el pago se recibió en origen</label>}
+            {mode === 'cuenta_corporativa' && <p className="muted">El saldo queda asociado al acuerdo corporativo del operador. La aptitud para retiro autónomo depende de la cuenta autorizada.</p>}
           </Section>
           <Section title="Generación de guía" icon={<Barcode />}>
             <label>Número de guía<input readOnly value={saved?.guide ?? 'Se asignará al guardar'} /></label>
             <p className="banner info">Formato DESTINO-AAMMDD-CORRELATIVO</p>
-            <button className="primary full" disabled={action.busy || origin === destination}><Package size={19} /> Guardar y generar QR</button>
+            <button className="primary full" disabled={action.busy || !quote}><Package size={19} /> Guardar y generar QR</button>
           </Section>
         </div>
         <ErrorNotice message={action.error} />
       </form>
       <Section title="Comprobante de envío" icon={<FileText />} className="receipt-panel">
         <div className="receipt print-target">
-          <img className="receipt-logo" src="/smartlocker-logo.png" alt="SmartLocker Bimodal" />
+          <Brand className="receipt-logo" />
           <h3>COMPROBANTE DE ENVÍO</h3>
           <div className="receipt-guide"><span>Número de guía</span><strong>{saved?.guide ?? 'Por generar'}</strong></div>
           <Rows entries={[
             ['Destino', cityName(saved?.destination ?? destination)],
-            ['Bus', saved ? saved.bus_code ?? 'Pendiente' : (selectedTrip ?? recommended)?.bus_code ?? 'Sin asignar'],
+            ['Transporte', transportLabels[saved?.transport_mode ?? transportMode]],
+            ['Tipo de servicio', saved?.service_type ?? (cargo ? 'carga' : serviceType)],
+            ['Transportadora', saved?.carrier_name ?? carriers.data?.find((item) => item.id === carrierCompanyId)?.name ?? '—'],
+            ['Referencia de guía externa', (saved?.carrier_reference ?? carrierReference) || '—'],
+            ['Salida', saved ? saved.bus_code ?? 'Pendiente' : (selectedTrip ?? recommended)?.bus_code ?? 'Sin asignar'],
             ['Placa', saved?.plate ?? (selectedTrip ?? recommended)?.plate],
             ['Remitente', saved?.sender_name ?? (sender.full_name || '—')],
             ['Destinatario', saved?.recipient_name ?? (recipient.full_name || '—')],
             ['Modalidad de pago', paymentMode(saved?.mode ?? mode)],
-            ['Importe', money(saved?.total ?? amount)],
+            ['Importe', saved ? money(saved.total) : quote ? money(quote.total) : '—'],
             ...(saved ? [['Dimensiones', dimensions(saved)], ['Estado', <Status value={saved.status} />]] as [string, React.ReactNode][] : []),
           ]} />
           {saved ? <QRImage id={saved.id} /> : <div className="qr-placeholder"><Barcode /> QR al guardar</div>}
@@ -164,7 +241,7 @@ export function ShipmentsPage() {
         {saved && <><p className="banner success" role="status">Guía {saved.guide} registrada.</p>
           <div className="actions">
             <Link className="button secondary" to={shipmentLink(saved.guide)}>Gestionar encomienda</Link>
-            <Link className="button secondary" to={'/buses?guia=' + encodeURIComponent(saved.guide)}>Ver en Buses</Link>
+            <Link className="button secondary" to={'/buses?guia=' + encodeURIComponent(saved.guide)}>Ver en Transportes</Link>
             <Link className="button secondary" to={'/recepcion?guia=' + encodeURIComponent(saved.guide)}>Ver en Recepción</Link>
           </div>
         </>}
