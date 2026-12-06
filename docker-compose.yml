@@ -1,0 +1,37 @@
+services:
+  database:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: smartlocker
+      POSTGRES_USER: smartlocker
+      POSTGRES_PASSWORD: "${SMARTLOCKER_POSTGRES_PASSWORD:-smartlocker-demo}"
+    volumes:
+      - smartlocker_postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "smartlocker", "-d", "smartlocker"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+  backend:
+    build: ./backend
+    environment:
+      SMARTLOCKER_DATABASE_URL: "postgresql://smartlocker:${SMARTLOCKER_POSTGRES_PASSWORD:-smartlocker-demo}@database:5432/smartlocker"
+      SMARTLOCKER_CORS: "http://localhost:${FRONTEND_PORT:-5173},http://127.0.0.1:${FRONTEND_PORT:-5173}"
+    ports:
+      - "127.0.0.1:${BACKEND_PORT:-8000}:8000"
+    depends_on:
+      database:
+        condition: service_healthy
+
+  frontend:
+    build: ./frontend
+    environment:
+      VITE_API_URL: http://localhost:${BACKEND_PORT:-8000}/api/v1
+    ports:
+      - "127.0.0.1:${FRONTEND_PORT:-5173}:5173"
+    depends_on:
+      - backend
+
+volumes:
+  smartlocker_postgres:

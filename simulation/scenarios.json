@@ -1,0 +1,33 @@
+{
+  "timezone": "America/La_Paz",
+  "shared_operating_hours": {
+    "monday_to_saturday": { "open": "07:00", "close": "20:00" },
+    "sundays_and_holidays": { "open": "07:00", "close": "16:00" }
+  },
+  "shared_inputs_pending_field_measurement": {
+    "floor_area_m2": null,
+    "clear_height_m": null,
+    "staff_count": null,
+    "bus_and_pickup_arrivals": null,
+    "service_time_distributions": null,
+    "holiday_calendar": null
+  },
+  "rack_layout_proposal": {
+    "quantity": 4,
+    "width_cm": 240,
+    "height_cm": 150,
+    "depth_cm": 60,
+    "levels_per_rack": 3,
+    "positions_per_level_top_to_bottom": [6, 4, 2]
+  },
+  "locker_layout_proposal": [
+    { "quantity": 12, "width_cm": 40, "height_cm": 30, "depth_cm": 50 },
+    { "quantity": 8, "width_cm": 50, "height_cm": 45, "depth_cm": 55 },
+    { "quantity": 4, "width_cm": 80, "height_cm": 45, "depth_cm": 55 }
+  ],
+  "scenarios": [
+    { "id": "E0", "layout": "observed_operation", "self_service": false },
+    { "id": "E1", "layout": "proposed_racks", "capacity": 48, "self_service": false },
+    { "id": "E2", "layout": "proposed_racks_and_lockers", "capacity": 72, "self_service": true }
+  ]
+}
