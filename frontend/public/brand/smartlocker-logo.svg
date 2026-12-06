@@ -1,17 +1,15 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 430 96" role="img" aria-labelledby="title desc">
-  <title id="title">SmartLocker Bimodal &amp; Aéreo</title>
-  <desc id="desc">Casillero inteligente con una encomienda en movimiento.</desc>
-  <g transform="translate(8 8)">
-    <rect x="3" y="3" width="62" height="74" rx="12" fill="#12344b"/>
-    <path d="M14 17h40M33 18v48M14 42h19M39 29h9M39 50h9" fill="none" stroke="#f5f8fb" stroke-linecap="round" stroke-width="3"/>
-    <circle cx="27" cy="31" r="2" fill="#55b5a8"/>
-    <circle cx="47" cy="39" r="2" fill="#55b5a8"/>
-    <path d="m43 52 15-8 13 7-15 9z" fill="#f3a43b"/>
-    <path d="M43 52v13l13 7V60z" fill="#e58d27"/>
-    <path d="m56 60 15-9v13l-15 8z" fill="#f8bd68"/>
-    <path d="m48 41 5-7 6 2" fill="none" stroke="#55b5a8" stroke-linecap="round" stroke-linejoin="round" stroke-width="3"/>
-    <path d="m57 34 3 3-4 2" fill="none" stroke="#55b5a8" stroke-linecap="round" stroke-linejoin="round" stroke-width="3"/>
+  <title id="title">SmartLocker Bimodal</title>
+  <desc id="desc">Caja minimalista roja para una encomienda en movimiento.</desc>
+  <g fill="none" stroke="#b31330" stroke-linecap="round" stroke-linejoin="round" stroke-width="4">
+    <path d="m12 31 34-17 34 17-34 17z"/>
+    <path d="M12 31v36l34 17V48"/>
+    <path d="m80 31v36L46 84"/>
+    <path d="m29 23 34 17"/>
+    <path d="M46 48v35"/>
+    <path d="m63 40 17-9"/>
+    <path d="m69 23 11 8-11 8"/>
   </g>
-  <text x="92" y="47" fill="#12344b" font-family="Inter, Segoe UI, Arial, sans-serif" font-size="35" font-weight="750" letter-spacing="-1.2">SmartLocker</text>
-  <text x="94" y="72" fill="#456174" font-family="Inter, Segoe UI, Arial, sans-serif" font-size="16" font-weight="600" letter-spacing="2.1">BIMODAL &amp; AÉREO</text>
+  <text x="103" y="48" fill="#142b3b" font-family="Inter, Segoe UI, Arial, sans-serif" font-size="35" font-weight="750" letter-spacing="-1.2">SmartLocker</text>
+  <text x="105" y="73" fill="#4a5965" font-family="Inter, Segoe UI, Arial, sans-serif" font-size="16" font-weight="600" letter-spacing="2.1">BIMODAL</text>
 </svg>

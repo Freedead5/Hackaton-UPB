@@ -8,7 +8,8 @@ from app.application.pricing import calculate_quote
 
 from app.application.warehouse import OperationError
 from app.domain.logistics import (
-    BOLIVIA, SENDABLE, TRANSITIONS, classify, format_guide, suitable_departures, utcnow,
+    BOLIVIA, SENDABLE, TRANSITIONS, classify, format_guide, locker_compatible,
+    suitable_departures, utcnow,
 )
 
 
@@ -37,6 +38,8 @@ class Shipments:
         return self.get(guide)
 
     def recommend(self, data, current_departure=None, now=None):
+        if data.get("transport_mode", "terrestre") != "terrestre":
+            raise OperationError("El alcance operativo actual es únicamente terrestre.", 422)
         route = self.store.trips(
             data["origin"], data["destination"], limit=1000,
             company_id=data.get("carrier_company_id"), transport_mode=data.get("transport_mode"),
@@ -55,12 +58,16 @@ class Shipments:
             updates["size"] = classify(values)
         if "pieces" in changes:
             updates["single_piece"] = values["pieces"] == 1
-        if {"weight", "width", "height", "depth", "service_type", "is_moving"}.intersection(changes):
+        if {"weight", "width", "height", "depth", "service_type", "is_moving", "can_rotate"}.intersection(changes):
             requested_type = changes.get("service_type", parcel.get("service_type", "encomienda"))
             moving = changes.get("is_moving", parcel.get("is_moving", False))
+            measurements = {
+                "width": values["width"], "height": values["height"], "depth": values["depth"],
+                "weight": values["weight"], "can_rotate": values.get("can_rotate", False),
+            }
             updates["service_type"] = (
                 "carga" if requested_type == "carga" or moving or values["weight"] >= 30
-                or updates.get("size", parcel["size"]) == "grande" else "encomienda"
+                or not locker_compatible(measurements) else "encomienda"
             )
         self.store.update("parcels", "guide", parcel["guide"], updates)
         updated = self.get(parcel["guide"])
@@ -77,12 +84,16 @@ class Shipments:
     def create(self, data, now=None):
         now = now or utcnow()
         tenant = self.store.tenant()
+        if not self.store.one("SELECT id FROM companies WHERE id=%s AND active", (tenant["company_id"],)):
+            raise OperationError("La empresa no está habilitada para registrar nuevas guías.", 403)
         cities = {city["code"] for city in self.store.destinations()}
         if data["origin"] not in cities or data["destination"] not in cities:
             raise OperationError("La ciudad de origen o destino no existe.", 422)
         if data["origin"] == data["destination"]:
             raise OperationError("El origen y el destino deben ser diferentes.", 422)
         modality = data.get("transport_mode", "terrestre")
+        if modality != "terrestre":
+            raise OperationError("El alcance operativo actual es únicamente terrestre.", 422)
         carrier_company_id = data.get("carrier_company_id") or tenant["company_id"]
         carrier = self.store.one("""
             SELECT id,name,transport_modes FROM companies WHERE id=%s AND active
@@ -123,9 +134,10 @@ class Shipments:
         sender = self.store.save_person(data["sender"])
         recipient = self.store.save_person(data["recipient"])
         package_size = classify(measurements)
+        locker_measurements = {**measurements, "weight": data["weight_kg"]}
         service_type = (
             "carga" if data.get("service_type") == "carga" or data.get("is_moving")
-            or data["weight_kg"] >= 30 or package_size == "grande" else "encomienda"
+            or data["weight_kg"] >= 30 or not locker_compatible(locker_measurements) else "encomienda"
         )
         self.store.insert("parcels", {
             "guide": guide, "bus_reference": trip["bus_code"] if trip else "",

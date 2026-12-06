@@ -81,7 +81,7 @@ def export_json(request: Request):
     with operation(request) as ops:
         return {
             "parameters": parameters(request, None), "layout": ops.store.layout(),
-            "inventory": safe_inventory(ops), "departures": ops.store.trips(limit=1000),
+            "inventory": safe_inventory(ops), "departures": ops.store.trips(limit=1000, company_id=ops.store.tenant()["company_id"]),
             "events": ops.store.all("SELECT * FROM simulation_events ORDER BY occurred_at"),
             "operational_events": operational_events(ops),
             "operational_metrics": ops.store.metrics(),
@@ -107,7 +107,7 @@ def export_csv(request: Request, dataset: str = Query("inventory", pattern="^(in
         elif dataset == "movements":
             rows = operational_events(ops)
         else:
-            rows = ops.store.trips(limit=1000)
+            rows = ops.store.trips(limit=1000, company_id=ops.store.tenant()["company_id"])
         buffer = io.StringIO(newline="")
         if rows:
             csv_rows = csv.DictWriter(buffer, fieldnames=list(rows[0]))

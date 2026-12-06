@@ -13,9 +13,10 @@ from psycopg import IntegrityError, OperationalError
 
 from app.application.warehouse import OperationError
 from app.application.notifications import Notifications
+from app.application.storage import Storage
 from app.infrastructure.operations_store import OperationsStore
 from app.infrastructure.postgres_warehouse import Database
-from app.presentation.api import b2b_routes, pickup_visit_routes, simulation_routes, storage_routes, transport_routes
+from app.presentation.api import b2b_routes, customer_routes, dashboard_routes, pickup_visit_routes, platform_routes, simulation_routes, storage_routes, transport_routes
 from app.seed import seed
 
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
@@ -32,6 +33,7 @@ def create_app(database_url: str | None = None, demo_inventory: str | None = Non
         with database.session(write=True) as repository:
             repository.connection.execute("SELECT set_config('smartlocker.global_admin','on',true)")
             store = OperationsStore(repository.connection)
+            Storage(store, simulated=simulated).expire_locker_reservations()
             Notifications(store).check()
             for door in store.all("""
                 SELECT l.slot_code,p.guide FROM locker_state l JOIN parcels p ON p.slot_code=l.slot_code
@@ -42,6 +44,7 @@ def create_app(database_url: str | None = None, demo_inventory: str | None = Non
                     AND e.kind='puerta_abierta_prolongada' AND e.occurred_at>=l.opened_at)
             """):
                 store.event(door["guide"], "puerta_abierta_prolongada", slot=door["slot_code"])
+                store.open_alert(door["guide"], "incidencia_falla_puerta")
 
     async def alert_worker():
         while True:
@@ -63,7 +66,7 @@ def create_app(database_url: str | None = None, demo_inventory: str | None = Non
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
-    application = FastAPI(title="SmartLocker Bimodal", version="0.2.0", lifespan=lifespan)
+    application = FastAPI(title="SmartLocker Bimodal", version="0.3.0", lifespan=lifespan)
     application.state.database = database
     application.state.secret = os.getenv("SMARTLOCKER_SECRET") or os.getenv("SMARTLOCKER_PIN_SECRET") or secrets.token_urlsafe(48)
     application.state.load_minutes = max(120, int(os.getenv("SMARTLOCKER_LOADING_MINUTES", "120")))
@@ -74,7 +77,7 @@ def create_app(database_url: str | None = None, demo_inventory: str | None = Non
         allow_origins=os.getenv(
             "SMARTLOCKER_CORS", "http://localhost:5173,http://127.0.0.1:5173",
         ).split(","),
-        allow_methods=["GET", "POST", "PATCH"],
+        allow_methods=["GET", "POST", "PATCH", "DELETE"],
         allow_headers=["Content-Type", "Authorization"],
     )
 
@@ -96,11 +99,12 @@ def create_app(database_url: str | None = None, demo_inventory: str | None = Non
     @application.get("/api/v1/health", tags=["Diagnóstico"])
     def health():
         database.ping()
-        return {"status": "ok", "database": "postgresql", "mode": "simulation" if simulated else "operational"}
+        return {"status": "ok", "database": "postgresql", "version": application.version,
+                "mode": "simulation" if simulated else "operational"}
 
     for router in (
         transport_routes.router, storage_routes.router, pickup_visit_routes.router,
-        simulation_routes.router, b2b_routes.router,
+        simulation_routes.router, b2b_routes.router, platform_routes.router, customer_routes.router, dashboard_routes.router,
     ):
         application.include_router(router, prefix="/api/v1")
     return application

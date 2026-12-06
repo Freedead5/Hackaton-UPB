@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import type { FormEvent } from 'react'
-import { useSearchParams } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import { Barcode, CheckCircle2, CreditCard, Hand, LockKeyhole, PackageCheck, ScanLine, Search, UserRound } from 'lucide-react'
 import { ErrorNotice, Heading, QRImage, Rows, ScanImage, Section, SlotGrid, Status } from '../../components/OperationsUI'
 import { ShipmentDirectory } from '../../components/ShipmentDirectory'
@@ -98,7 +98,10 @@ function Assisted({ guide }: { guide: string }) {
   const layout = useQuery<Layout>(current ? '/warehouse/layout' : null, 5000)
   const history = useQuery<Event[]>(current ? `/shipments/${current.id}/history` : null, 5000)
   const steps = ['llegada_destinatario', 'atencion_iniciada', 'ubicacion_localizada']
-  const milestone = steps.findIndex((kind) => !history.data?.some((event) => event.kind === kind))
+  const audit = history.data ?? []
+  const lastFailure = audit.map((event) => event.kind).lastIndexOf('visita_sin_retiro')
+  const visitEvents = audit.slice(lastFailure + 1)
+  const milestone = steps.findIndex((kind) => !visitEvents.some((event) => event.kind === kind))
   const rack = layout.data?.racks.find((item) => item.positions.some((slot) => slot.code === current?.slot_code))
 
   function lookupGuide(value: string) {
@@ -129,13 +132,33 @@ function Assisted({ guide }: { guide: string }) {
         ['Medidas', dimensions(current)], ['Modalidad', paymentMode(current.mode)],
         ['Importe pendiente', money(current.balance)], ['Estado', <Status value={current.status} />],
       ]} /><QRImage id={current.id} /></div>
-      {rack && <div className="pickup-rack"><h3>{rack.label}</h3>{[3, 2, 1].map((level) => <SlotGrid key={level} positions={rack.positions.filter((slot) => slot.level === level)} active={current.slot_code} />)}</div>}
+      {rack && <div className="pickup-rack"><h3>{rack.label}</h3>{[...new Set(rack.positions.map((slot) => slot.level))]
+        .sort((a, b) => (b ?? 0) - (a ?? 0)).map((level) => <SlotGrid key={level} positions={rack.positions.filter((slot) => slot.level === level)} active={current.slot_code} />)}</div>}
       {current.status === 'disponible' && current.slot_kind === 'rack' && <CustomerPickupCode key={current.guide} guide={current.guide} />}
-      {current.status === 'disponible' && current.slot_kind === 'rack' && history.data && milestone >= 0 && <button type="button"
+      {!['entregada', 'cancelada'].includes(current.status) && history.data && milestone >= 0 && <button type="button"
         className="secondary" disabled={action.busy} onClick={async () => {
           const result = await action.act(() => post('/pickup/assisted-event/' + steps[milestone], { guide: current.guide }))
           if (result) history.refresh()
         }}>{['Registrar llegada del destinatario', 'Iniciar atención', 'Confirmar localización'][milestone]}</button>}
+      {current.status === 'disponible' && current.slot_kind === 'casillero' &&
+        <Link className="button secondary" to={'/almacen?posicion=' + encodeURIComponent(current.slot_code ?? '')}>Solicitar traslado a rack para retiro asistido</Link>}
+      {!['entregada', 'cancelada'].includes(current.status) && history.data && milestone !== 0 && <details>
+        <summary>Registrar salida sin retiro</summary>
+        <form className="stack" onSubmit={async (event) => {
+          event.preventDefault()
+          const form = event.currentTarget
+          if (await action.act(() => post('/pickup/visit-failures', { guide: current.guide, ...Object.fromEntries(new FormData(form)) }))) {
+            form.reset(); history.refresh(); invalidateOperations(); setMessage('Salida sin retiro registrada.')
+          }
+        }}>
+          <label>Motivo<select name="reason">
+            <option value="pieza_no_disponible">Pieza aún no disponible</option><option value="sin_localizar">Pieza sin localizar</option>
+            <option value="pago_pendiente">Pago pendiente</option><option value="falla_puerta">Falla de puerta</option><option value="otro">Otro</option>
+          </select></label>
+          <label>Observación<input name="notes" maxLength={300} /></label>
+          <button className="secondary" disabled={action.busy}>Cerrar visita sin entrega</button>
+        </form>
+      </details>}
       {current.status === 'disponible' && Number(current.balance) > 0 && <form className="inline-form" onSubmit={async (event) => {
         event.preventDefault()
         const data = new FormData(event.currentTarget)

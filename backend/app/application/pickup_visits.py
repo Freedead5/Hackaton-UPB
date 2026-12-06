@@ -1,6 +1,8 @@
 import hmac
 from datetime import timedelta
+from zoneinfo import ZoneInfo
 
+from app.application.site_hours import is_open_at
 from app.application.warehouse import OperationError
 from app.domain.logistics import eligible, utcnow
 
@@ -13,6 +15,9 @@ class PickupVisits:
 
     def access_code(self, guide):
         return hmac.digest(self.secret, ("rack-visit:" + guide).encode(), "sha256").hex()[:32].upper()
+
+    def ownership_code(self, guide):
+        return hmac.digest(self.secret, ("customer-claim:" + guide).encode(), "sha256").hex()[:32].upper()
 
     def locker_access_code(self, guide):
         return hmac.digest(self.secret, ("locker-appointment:" + guide).encode(), "sha256").hex()[:32].upper()
@@ -44,6 +49,10 @@ class PickupVisits:
         now = utcnow()
         if not now < scheduled_at <= now + timedelta(days=30):
             raise OperationError("Elige una fecha futura dentro de los próximos 30 días.", 422)
+        site = self.store.one("SELECT timezone FROM warehouses WHERE code=%s", (parcel["site_code"],))
+        local_datetime = scheduled_at.astimezone(ZoneInfo(site["timezone"]))
+        if not is_open_at(self.store, parcel["site_code"], local_datetime):
+            raise OperationError("La cita debe estar dentro del horario de atención de la sede.", 422)
         guide = parcel["guide"]
         visit = self.store.pickup_visit(guide)
         if visit and visit["arrived_at"]:

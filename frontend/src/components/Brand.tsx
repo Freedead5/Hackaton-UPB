@@ -1,6 +1,7 @@
-export function Brand({ className = '' }: { className?: string }) {
+export function Brand({ className = '', onDark = false }: { className?: string; onDark?: boolean }) {
   return <span className={`brand ${className}`}>
-    <img src="/brand/smartlocker-isotipo.svg" alt="" aria-hidden="true" />
-    <span><strong>SmartLocker</strong> <small>Bimodal &amp; Aéreo</small></span>
+    <img className="brand-logo"
+      src={onDark ? '/brand/smartlocker-logo-dark-background.svg' : '/brand/smartlocker-logo.svg'}
+      alt="SmartLocker Bimodal" />
   </span>
 }

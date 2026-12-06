@@ -1,4 +1,4 @@
-from datetime import timedelta
+from datetime import date, timedelta
 from hashlib import sha256
 
 from fastapi import APIRouter, Depends, Request
@@ -8,7 +8,8 @@ from app.application.warehouse import OperationError
 from app.domain.logistics import utcnow
 from app.presentation.api.dependencies import operation
 from app.presentation.api.operations_schemas import (
-    BankExpansion, Contract, CorporateAccountCreate, OperatorCreate, SiteChange, SiteCompanyAccess, SiteCreate,
+    BankExpansion, Contract, CorporateAccountCreate, HolidayCreate, OperatorCreate, SiteChange,
+    SiteCompanyAccess, SiteCreate,
 )
 from app.security import operator, password_hasher, require
 
@@ -49,6 +50,7 @@ def current_company(request: Request, _=Depends(operator)):
 @router.get("/sites")
 def sites(request: Request, _=Depends(operator)):
     with operation(request) as ops:
+        ops.store.run("SELECT set_config('smartlocker.fixed_site','',true)")
         return ops.store.all("""
             SELECT w.*,c.name AS company_name
             FROM warehouses w JOIN companies c ON c.id=w.company_id
@@ -60,6 +62,8 @@ def sites(request: Request, _=Depends(operator)):
 def add_site(body: SiteCreate, request: Request, user=Depends(require())):
     with operation(request, user, write=True) as ops:
         tenant = ops.store.tenant()
+        if not ops.store.one("SELECT id FROM companies WHERE id=%s AND active", (tenant["company_id"],)):
+            raise OperationError("La empresa no está habilitada para crear nuevas sedes.", 403)
         if not ops.store.one("SELECT code FROM destinations WHERE code=%s", (body.city,)):
             raise OperationError("La ciudad no existe en el catálogo.", 422)
         key = ops.store.insert("warehouses", {**body.model_dump(), "company_id": tenant["company_id"]},
@@ -94,7 +98,12 @@ def site_availability(
         return {
             "site_code": site_code, "site": site["label"], "site_type": site["site_type"],
             "timezone": site["timezone"], "opening_time": site["opening_time"],
-            "closing_time": site["closing_time"], "pickup_window_hours": site["pickup_window_hours"],
+            "closing_time": site["closing_time"],
+            "sunday_opening_time": site["sunday_opening_time"],
+            "sunday_closing_time": site["sunday_closing_time"],
+            "holiday_opening_time": site["holiday_opening_time"],
+            "holiday_closing_time": site["holiday_closing_time"],
+            "pickup_window_hours": site["pickup_window_hours"],
             "start_at": start, "end_at": end, "available_by_size": capacity,
             "assisted_pickup_available": True,
             "no_capacity_reason": None if any(capacity.values()) else "sin_cupo_compatible_en_esa_franja",
@@ -103,19 +112,72 @@ def site_availability(
 
 @router.patch("/sites/{site_code}")
 def configure_site(site_code: str, body: SiteChange, request: Request, user=Depends(require())):
+    with operation(request, user, write=True) as ops:
+        tenant = ops.store.tenant()
+        current = ops.store.one("SELECT * FROM warehouses WHERE code=%s", (site_code,))
+        if not current:
+            raise OperationError("No se encontró la sede.", 404)
+        if current["company_id"] != tenant["company_id"] or user["role"] != "admin":
+            raise OperationError("Solo el administrador de la empresa propietaria puede configurar la sede.", 403)
+        return update_site(ops, current, body)
+
+
+def update_site(ops, current, body):
     changes = body.model_dump(exclude_none=True)
     if not changes:
         raise OperationError("Indica al menos una configuración para actualizar.", 422)
-    with operation(request, user, write=True) as ops:
-        current = ops.store.one("SELECT code,opening_time,closing_time FROM warehouses WHERE code=%s", (site_code,))
-        if not current:
-            raise OperationError("No se encontró la sede.", 404)
-        opening = changes.get("opening_time", current["opening_time"])
-        closing = changes.get("closing_time", current["closing_time"])
-        if opening >= closing:
+    for prefix in ("", "sunday_", "holiday_"):
+        opening = prefix + "opening_time"
+        closing = prefix + "closing_time"
+        if changes.get(opening, current[opening]) >= changes.get(closing, current[closing]):
             raise OperationError("La hora de cierre debe ser posterior a la apertura.", 422)
-        ops.store.update("warehouses", "code", site_code, changes)
-        return ops.store.one("SELECT * FROM warehouses WHERE code=%s", (site_code,))
+    if current["code"] == "BIMODAL" and changes.get("pickup_window_hours", 24) != 24:
+        raise OperationError("La ventana de retiro del piloto es de 24 horas.", 422)
+    ops.store.update("warehouses", "code", current["code"], changes)
+    return ops.store.one("SELECT * FROM warehouses WHERE code=%s", (current["code"],))
+
+
+@router.get("/sites/{site_code}/holidays")
+def site_holidays(site_code: str, request: Request, _=Depends(operator)):
+    with operation(request) as ops:
+        if not ops.store.one("SELECT code FROM warehouses WHERE code=%s", (site_code,)):
+            raise OperationError("No se encontró la sede.", 404)
+        return ops.store.all(
+            "SELECT site_code,holiday,label FROM warehouse_holidays WHERE site_code=%s ORDER BY holiday",
+            (site_code,),
+        )
+
+
+@router.post("/sites/{site_code}/holidays", status_code=201)
+def add_site_holiday(site_code: str, body: HolidayCreate, request: Request, user=Depends(require())):
+    with operation(request, user, write=True) as ops:
+        company_id = ops.store.tenant()["company_id"]
+        site = ops.store.one("SELECT code,company_id FROM warehouses WHERE code=%s", (site_code,))
+        if not site:
+            raise OperationError("No se encontró la sede.", 404)
+        if site["company_id"] != company_id or user["role"] != "admin":
+            raise OperationError("Solo el administrador de la empresa propietaria puede configurar festivos.", 403)
+        return ops.store.one("""
+            INSERT INTO warehouse_holidays (site_code,holiday,label) VALUES (%s,%s,%s)
+            ON CONFLICT (site_code,holiday) DO UPDATE SET label=excluded.label
+            RETURNING site_code,holiday,label
+        """, (site_code, body.holiday, body.label))
+
+
+@router.delete("/sites/{site_code}/holidays/{holiday}")
+def remove_site_holiday(site_code: str, holiday: date, request: Request, user=Depends(require())):
+    with operation(request, user, write=True) as ops:
+        company_id = ops.store.tenant()["company_id"]
+        site = ops.store.one("SELECT code,company_id FROM warehouses WHERE code=%s", (site_code,))
+        if not site:
+            raise OperationError("No se encontró la sede.", 404)
+        if site["company_id"] != company_id or user["role"] != "admin":
+            raise OperationError("Solo el administrador de la empresa propietaria puede configurar festivos.", 403)
+        ops.store.run(
+            "DELETE FROM warehouse_holidays WHERE site_code=%s AND holiday=%s",
+            (site_code, holiday),
+        )
+        return {"site_code": site_code, "holiday": holiday, "removed": True}
 
 
 @router.get("/sites/{site_code}/access")
@@ -152,47 +214,52 @@ def share_site(site_code: str, body: SiteCompanyAccess, request: Request, user=D
 @router.post("/sites/{site_code}/banks/expand", status_code=201)
 def expand_bank(site_code: str, body: BankExpansion, request: Request, user=Depends(require())):
     with operation(request, user, write=True) as ops:
-        site = ops.store.one("SELECT code FROM warehouses WHERE code=%s", (site_code,))
-        if not site:
-            raise OperationError("No se encontró la sede.", 404)
-        existing = ops.store.one("SELECT warehouse_code FROM locker_modules WHERE code=%s", (body.module_code,))
-        if existing and existing["warehouse_code"] != site_code:
-            raise OperationError("El código del módulo ya pertenece a otra sede.", 409)
-        ops.store.run("""
-            INSERT INTO locker_modules (code,warehouse_code,label) VALUES (%s,%s,%s)
-            ON CONFLICT (code) DO UPDATE SET label=excluded.label
-        """, (body.module_code, site_code, body.label))
-        prefix = site_code[:4].upper() + "-" + sha256(site_code.encode()).hexdigest()[:4].upper()
-        row = ops.store.one("""
-            SELECT COALESCE(max((regexp_match(code,'([0-9]+)$'))[1]::INTEGER),0) AS last
-            FROM slots WHERE code LIKE %s
-        """, (prefix + "-%",))
-        next_number = row["last"] + 1
-        created = []
-        door_groups = (
-            ("pequeno", body.small_doors, 40, 30, 50, 8),
-            ("mediano", body.medium_doors, 50, 45, 55, 18),
-            ("grande", body.large_doors, 80, 45, 55, 30),
-        )
-        for size, quantity, width, height, depth, weight in door_groups:
-            for _ in range(quantity):
-                code = f"{prefix}-{next_number:04d}"
-                row_number = (next_number - 1) // 12 + 1
-                column = (next_number - 1) % 12 + 1
-                ops.store.insert("slots", {
-                    "code": code, "kind": "casillero", "warehouse_code": site_code,
-                    "module_code": body.module_code, "width": width, "height": height,
-                    "depth": depth, "weight": weight, "accepts_fragile": False,
-                    "size": size, "nominal_width": width, "nominal_height": height,
-                    "nominal_depth": depth, "opening_width": width, "opening_height": height,
-                    "layout_row": row_number, "layout_column": column,
-                    "relative_width": width / 40, "relative_height": height / 30,
-                    "x": (column - 1) * width, "y": (row_number - 1) * 30,
-                }, key="code")
-                ops.store.insert("locker_state", {"slot_code": code}, key="slot_code")
-                created.append(code)
-                next_number += 1
-        return {"site_code": site_code, "module_code": body.module_code, "created": created}
+        return create_bank_doors(ops, site_code, body)
+
+
+def create_bank_doors(ops, site_code, body):
+    site = ops.store.one("SELECT code FROM warehouses WHERE code=%s FOR UPDATE", (site_code,))
+    if not site:
+        raise OperationError("No se encontró la sede.", 404)
+    existing = ops.store.one("SELECT warehouse_code FROM locker_modules WHERE code=%s", (body.module_code,))
+    if existing and existing["warehouse_code"] != site_code:
+        raise OperationError("El código del módulo ya pertenece a otra sede.", 409)
+    ops.store.run("""
+        INSERT INTO locker_modules (code,warehouse_code,label) VALUES (%s,%s,%s)
+        ON CONFLICT (code) DO UPDATE SET label=excluded.label
+    """, (body.module_code, site_code, body.label))
+    prefix = site_code[:4].upper() + "-" + sha256(site_code.encode()).hexdigest()[:4].upper()
+    row = ops.store.one("""
+        SELECT COALESCE(max((regexp_match(code,'([0-9]+)$'))[1]::INTEGER),0) AS last
+        FROM slots WHERE code LIKE %s
+    """, (prefix + "-%",))
+    next_number = row["last"] + 1
+    created = []
+    door_groups = (
+        ("pequeno", body.small_doors, 50, 20, 60, 10),
+        ("mediano", body.medium_doors, 50, 40, 60, 15),
+        ("grande", body.large_doors, 50, 60, 60, 25),
+    )
+    for size, quantity, width, height, depth, weight in door_groups:
+        for _ in range(quantity):
+            code = f"{prefix}-{next_number:04d}"
+            row_number = (next_number - 1) // 12 + 1
+            column = (next_number - 1) % 12 + 1
+            ops.store.insert("slots", {
+                "code": code, "kind": "casillero", "warehouse_code": site_code,
+                "module_code": body.module_code, "width": width, "height": height,
+                "depth": depth, "weight": weight, "accepts_fragile": False,
+                "size": size, "nominal_width": width, "nominal_height": height,
+                "nominal_depth": depth, "opening_width": width - 2,
+                "opening_height": height - 2, "opening_depth": depth - 2,
+                "layout_row": row_number, "layout_column": column,
+                "relative_width": width / 40, "relative_height": height / 20,
+                "x": (column - 1) * width, "y": (row_number - 1) * 20,
+            }, key="code")
+            ops.store.insert("locker_state", {"slot_code": code}, key="slot_code")
+            created.append(code)
+            next_number += 1
+    return {"site_code": site_code, "module_code": body.module_code, "created": created}
 
 
 @router.get("/commercial/contracts")

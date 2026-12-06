@@ -3,7 +3,7 @@ import type { FormEvent } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { BusFront, PackageCheck } from 'lucide-react'
 import { ErrorNotice, Heading, History, QRImage, Rows, Section, Status } from '../../components/OperationsUI'
-import { dimensions, formatDate, invalidateOperations, patch, shipmentPath, useAction, useQuery } from '../../services/operations'
+import { dimensions, formatDate, invalidateOperations, patch, post, shipmentPath, useAction, useQuery } from '../../services/operations'
 import type { Event, Shipment, Trip, User } from '../../services/operations'
 
 export function ShipmentDetails({ user }: { user: User }) {
@@ -36,10 +36,25 @@ export function ShipmentDetails({ user }: { user: User }) {
           ]} /></div>
         </Section>
         {canEdit && beforeLoading && <PackageEditor key={item.id} item={item} />}
+        <CustomerProof key={item.guide} guide={item.guide} />
       </div>
       <Section title="Historial de movimientos"><ErrorNotice message={events.error} /><History events={events.data ?? []} /></Section>
     </>}
   </div>
+}
+
+function CustomerProof({ guide }: { guide: string }) {
+  const action = useAction()
+  const [code, setCode] = useState('')
+  return <Section title="Vinculación con el cliente">
+    <p>Verifica la identidad del destinatario antes de entregarle este código privado.</p>
+    <button type="button" className="secondary" disabled={action.busy} onClick={async () => {
+      const proof = await action.act(() => post<{ code: string }>(`/shipments/${encodeURIComponent(guide)}/customer-proof`))
+      if (proof) setCode(proof.code)
+    }}>{code ? 'Mostrar código de nuevo' : 'Mostrar código de titularidad'}</button>
+    {code && <p><code>{code}</code></p>}
+    <ErrorNotice message={action.error} />
+  </Section>
 }
 
 function PackageEditor({ item }: { item: Shipment }) {

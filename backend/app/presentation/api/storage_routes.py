@@ -6,11 +6,11 @@ from fastapi.responses import JSONResponse
 
 from app.application.storage import qr_png
 from app.application.warehouse import OperationError
-from app.domain.logistics import utcnow
+from app.domain.logistics import classify, utcnow
 from app.presentation.api.dependencies import operation
 from app.presentation.api.operations_schemas import (
-    Assisted, Deposit, LockerEvent, Notice, ParcelNotice, ParcelRef, Payment, PickupConfirmation, QRCredential,
-    Reassign, Release, Reservation, Scan, SlotChange, Verification,
+    Assisted, Deposit, ExistingRack, LockerEvent, Notice, ParcelNotice, ParcelRef, Payment, PickupConfirmation, QRCredential,
+    LocationCount, Reassign, Release, Reservation, Scan, SlotChange, Verification, VisitFailure, WarehouseIncident,
 )
 from app.security import operator, require
 
@@ -36,6 +36,12 @@ def scan(body: Scan, request: Request, _=Depends(warehouse_staff)):
 def release_cargo(body: ParcelRef, request: Request, user=Depends(warehouse_staff)):
     with operation(request, user, write=True) as ops:
         return ops.release_cargo(ops.get(body.guide))
+
+
+@router.post("/reception/receive-piece", tags=["Recepción"])
+def receive_piece(body: ParcelRef, request: Request, user=Depends(warehouse_staff)):
+    with operation(request, user, write=True) as ops:
+        return ops.receive_piece(ops.get(body.guide))
 
 
 @router.post("/reception/verify", tags=["Recepción"])
@@ -71,14 +77,18 @@ def reserve(body: Reservation, request: Request, user=Depends(warehouse_staff)):
 @router.post("/reception/confirm-storage", tags=["Recepción"])
 def confirm_storage(body: Deposit, request: Request, user=Depends(warehouse_staff)):
     with operation(request, user, write=True) as ops:
-        return with_qr(ops.deposit(ops.get(body.guide), body.present, body.closed, body.locker_pickup_at))
+        parcel = ops.get(body.guide)
+        result = ops.deposit(parcel, body.present, body.closed, body.locker_pickup_at)
+        if body.reason:
+            ops.store.event(parcel["guide"], "motivo_deposito", user["id"], slot=parcel["slot_code"], notes=body.reason)
+        return with_qr(result)
 
 
 @router.get("/warehouse/summary", tags=["Almacén"])
 def summary(request: Request, _=Depends(operator)):
     with operation(request) as ops:
         positions = ops.store.positions()
-        states = ["disponible", "reservada", "ocupada", "inhabilitada"]
+        states = ["disponible", "reservada", "ocupada", "pendiente_liberacion", "inhabilitada"]
         counts = {state: sum(p["state"] == state for p in positions) for state in states}
         groups = {
             kind: {state: sum(p[field] == kind and p["state"] == state for p in positions)
@@ -92,7 +102,8 @@ def summary(request: Request, _=Depends(operator)):
 @router.get("/metrics", tags=["Almacén"])
 def metrics(request: Request, _=Depends(operator)):
     with operation(request) as ops:
-        return {"source": "operacion_local", **ops.store.metrics(), "transport": ops.store.trips(limit=20)}
+        return {"source": "operacion_local", **ops.store.metrics(),
+                "transport": ops.store.trips(limit=20, company_id=ops.store.tenant()["company_id"])}
 
 
 @router.get("/warehouse/layout", tags=["Almacén"])
@@ -154,7 +165,37 @@ def queue(request: Request, _=Depends(operator)):
 @router.post("/warehouse/reassign", tags=["Almacén"])
 def reassign(body: Reassign, request: Request, user=Depends(warehouse_staff)):
     with operation(request, user, write=True) as ops:
-        return with_qr(ops.reassign(ops.get(body.guide), body.code, body.confirmed))
+        parcel = ops.get(body.guide)
+        result = ops.reassign(parcel, body.code, body.confirmed)
+        if body.reason:
+            ops.store.event(parcel["guide"], "motivo_reubicacion", user["id"], old_slot=parcel["slot_code"],
+                            slot=body.code, notes=body.reason)
+        return with_qr(result)
+
+
+@router.post("/warehouse/incidents", status_code=201, tags=["Almacén"])
+def report_incident(body: WarehouseIncident, request: Request, user=Depends(warehouse_staff)):
+    with operation(request, user, write=True) as ops:
+        parcel = ops.get(body.guide)
+        ops.store.event(parcel["guide"], "incidencia_" + body.reason, user["id"],
+                        slot=parcel["slot_code"], notes=body.notes)
+        ops.store.open_alert(parcel["guide"], "incidencia_" + body.reason)
+        return {"guide": parcel["guide"], "reason": body.reason}
+
+
+@router.post("/warehouse/location-counts", status_code=201, tags=["Almacén"])
+def count_location(body: LocationCount, request: Request, user=Depends(warehouse_staff)):
+    with operation(request, user, write=True) as ops:
+        slots = ops.store.positions(body.code)
+        if not slots or not slots[0]["guide"] or slots[0]["state"] == "reservada":
+            raise OperationError("Selecciona una posición ocupada de tu empresa.", 404)
+        slot = slots[0]
+        matched = slot["guide"] == body.observed_guide
+        ops.store.event(slot["guide"], "conteo_ubicacion_correcta" if matched else "conteo_ubicacion_discrepante",
+                        user["id"], slot=slot["code"], notes=body.observed_guide)
+        if not matched:
+            ops.store.open_alert(slot["guide"], "incidencia_discrepancia_ubicacion")
+        return {"matched": matched}
 
 
 @router.post("/warehouse/release", tags=["Almacén"])
@@ -173,6 +214,34 @@ def notify_available(body: ParcelNotice, request: Request, user=Depends(warehous
 def racks(request: Request, _=Depends(operator)):
     with operation(request) as ops:
         return ops.store.layout()["racks"]
+
+
+@router.post("/racks", status_code=201, tags=["Almacén"])
+def register_rack(body: ExistingRack, request: Request, user=Depends(require())):
+    with operation(request, user, write=True) as ops:
+        if not ops.store.one("SELECT code FROM warehouses WHERE code=%s AND company_id=%s AND active",
+                             (body.site_code, user["company_id"])):
+            raise OperationError("Selecciona una sede habilitada de tu empresa.", 404)
+        ops.store.insert("racks", {
+            "code": body.code, "label": body.label, "warehouse_code": body.site_code,
+            "exterior_width": body.width * body.positions_per_level,
+            "exterior_height": body.height * body.levels, "exterior_depth": body.depth,
+        }, key="code")
+        size = classify(body.model_dump() | {"can_rotate": False})
+        for level in range(1, body.levels + 1):
+            ops.store.run("INSERT INTO rack_levels (rack_code,level) VALUES (%s,%s)", (body.code, level))
+            for column in range(1, body.positions_per_level + 1):
+                row = body.levels - level + 1
+                ops.store.insert("slots", {
+                    "code": f"{body.code}-N{level}-{column:02d}", "warehouse_code": body.site_code, "kind": "rack",
+                    "rack_code": body.code, "level": level, "size": size, "accepts_fragile": body.accepts_fragile,
+                    "width": body.width, "height": body.height, "depth": body.depth, "weight": body.weight,
+                    "nominal_width": body.width, "nominal_height": body.height, "nominal_depth": body.depth,
+                    "opening_width": body.width, "opening_height": body.height, "opening_depth": body.depth,
+                    "layout_row": row, "layout_column": column, "x": (column - 1) * body.width,
+                    "y": (row - 1) * body.height, "relative_width": body.width / 40,
+                }, key="code")
+        return {"code": body.code, "positions": body.levels * body.positions_per_level}
 
 
 @router.get("/racks/{code}", tags=["Almacén"])
@@ -279,15 +348,37 @@ def assisted_event(event_type: str, body: ParcelRef, request: Request, user=Depe
                 "ubicacion_localizada": "atencion_iniciada"}
     with operation(request, user, write=True) as ops:
         parcel = ops.get(body.guide)
-        if (event_type not in previous or parcel["status"] != "disponible" or parcel["slot_kind"] != "rack"):
-            raise OperationError("El hito requiere una encomienda disponible en rack.", 422)
-        history = {item["kind"] for item in ops.store.history(parcel["guide"])}
+        if event_type not in previous or parcel["status"] in {"entregada", "cancelada"}:
+            raise OperationError("El hito requiere una encomienda activa.", 422)
+        ops.store.run("SELECT id FROM parcels WHERE id=%s FOR UPDATE", (parcel["id"],))
+        history = set()
+        for item in ops.store.history(parcel["guide"]):
+            if item["kind"] == "visita_sin_retiro":
+                history.clear()
+            else:
+                history.add(item["kind"])
         required = previous[event_type]
         if required and required not in history:
             raise OperationError("Registra primero el hito anterior.")
         if event_type not in history:
             ops.store.event(parcel["guide"], event_type, user["id"], slot=parcel["slot_code"])
         return {"event": event_type, "guide": parcel["guide"]}
+
+
+@router.post("/pickup/visit-failures", status_code=201, tags=["Retiro"])
+def failed_visit(body: VisitFailure, request: Request, user=Depends(pickup_staff)):
+    with operation(request, user, write=True) as ops:
+        parcel = ops.get(body.guide)
+        ops.store.run("SELECT id FROM parcels WHERE id=%s FOR UPDATE", (parcel["id"],))
+        latest = ops.store.one("""SELECT kind FROM parcel_events WHERE guide=%s
+            AND kind IN ('llegada_destinatario','visita_sin_retiro','retiro_confirmado') ORDER BY id DESC LIMIT 1""",
+                               (parcel["guide"],))
+        if not latest or latest["kind"] != "llegada_destinatario" or parcel["status"] in {"entregada", "cancelada"}:
+            raise OperationError("Registra la llegada del cliente antes de cerrar la visita.")
+        notes = body.reason + (" · " + body.notes if body.notes else "")
+        ops.store.event(parcel["guide"], "visita_sin_retiro", user["id"], slot=parcel["slot_code"], notes=notes)
+        ops.store.run("DELETE FROM pickup_visits WHERE guide=%s", (parcel["guide"],))
+        return {"guide": parcel["guide"], "reason": body.reason}
 
 
 @router.post("/pickup/register-payment", tags=["Pagos"])
@@ -319,13 +410,24 @@ def check_alerts(request: Request, user=Depends(require())):
 def notify_alert(alert_id: int, body: Notice, request: Request,
                  user=Depends(require("recepcion", "ventanilla"))):
     with operation(request, user, write=True) as ops:
-        item = ops.store.one("SELECT * FROM alerts WHERE id=%s AND resolved_at IS NULL", (alert_id,))
+        item = ops.store.one("SELECT * FROM alerts WHERE id=%s AND kind='retiro_72h' AND resolved_at IS NULL", (alert_id,))
         if not item:
             raise OperationError("La alerta no existe o ya se resolvió.", 404)
         parcel = ops.get(item["guide"])
         if parcel["status"] != "disponible":
             raise OperationError("La encomienda ya no está disponible para retiro.")
         return ops.notices.send(parcel, "retiro_72h", body.channel, alert_id)
+
+
+@router.post("/alerts/{alert_id}/resolve-incident", tags=["Alertas"])
+def resolve_incident(alert_id: int, request: Request, user=Depends(require("recepcion", "ventanilla"))):
+    with operation(request, user, write=True) as ops:
+        item = ops.store.one("""UPDATE alerts SET resolved_at=clock_timestamp()
+            WHERE id=%s AND resolved_at IS NULL AND left(kind,11)='incidencia_' RETURNING guide,kind""", (alert_id,))
+        if not item:
+            raise OperationError("No se encontró una incidencia abierta.", 404)
+        ops.store.event(item["guide"], "incidencia_resuelta", user["id"], notes=item["kind"])
+        return item
 
 
 @router.get("/notifications/history", tags=["Alertas"])

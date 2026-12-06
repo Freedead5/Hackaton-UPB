@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 430 96" role="img" aria-labelledby="title desc">
+  <title id="title">SmartLocker Bimodal</title>
+  <desc id="desc">Caja minimalista roja sobre fondo oscuro.</desc>
+  <g fill="none" stroke="#f04a64" stroke-linecap="round" stroke-linejoin="round" stroke-width="4">
+    <path d="m12 31 34-17 34 17-34 17z"/>
+    <path d="M12 31v36l34 17V48"/>
+    <path d="m80 31v36L46 84"/>
+    <path d="m29 23 34 17"/>
+    <path d="M46 48v35"/>
+    <path d="m63 40 17-9"/>
+    <path d="m69 23 11 8-11 8"/>
+  </g>
+  <text x="103" y="48" fill="#f5f7fa" font-family="Inter, Segoe UI, Arial, sans-serif" font-size="35" font-weight="750" letter-spacing="-1.2">SmartLocker</text>
+  <text x="105" y="73" fill="#d2dae2" font-family="Inter, Segoe UI, Arial, sans-serif" font-size="16" font-weight="600" letter-spacing="2.1">BIMODAL</text>
+</svg>

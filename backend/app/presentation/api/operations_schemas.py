@@ -1,4 +1,4 @@
-from datetime import datetime, time
+from datetime import date, datetime, time
 from decimal import Decimal
 from typing import Annotated, Literal
 from uuid import UUID
@@ -48,6 +48,9 @@ class TransportRequest(Form):
     height_cm: Dimension
     depth_cm: Dimension
     weight_kg: Weight
+    service_type: Literal["encomienda", "carga"] = "encomienda"
+    is_moving: bool = False
+    can_rotate: bool = False
 
 
 class Shipment(TransportRequest):
@@ -140,6 +143,18 @@ class Departure(Form):
         return self
 
 
+class DepartureChange(Form):
+    scheduled_at: AwareDatetime
+    estimated_arrival_at: AwareDatetime
+    parcel_limit: int = Field(gt=0, le=1000)
+
+    @model_validator(mode="after")
+    def validate_times(self):
+        if self.estimated_arrival_at <= self.scheduled_at:
+            raise ValueError("La llegada debe ser posterior a la salida.")
+        return self
+
+
 class ImportedDeparture(Form):
     transport_mode: TransportMode
     vehicle_code: Code
@@ -211,14 +226,44 @@ class Reservation(ParcelRef):
 
 
 class Deposit(ParcelRef):
+    reason: str | None = Field(default=None, max_length=300)
     locker_pickup_at: AwareDatetime | None = None
     present: bool
     closed: bool
 
 
 class Reassign(ParcelRef):
+    reason: str | None = Field(default=None, max_length=300)
     code: Code
     confirmed: bool = False
+
+
+class VisitFailure(ParcelRef):
+    reason: Literal["pieza_no_disponible", "sin_localizar", "pago_pendiente", "falla_puerta", "otro"]
+    notes: str | None = Field(default=None, max_length=300)
+
+
+class WarehouseIncident(ParcelRef):
+    reason: Literal["falla_puerta", "discrepancia_ubicacion", "otro"]
+    notes: str = Field(min_length=3, max_length=300)
+
+
+class LocationCount(Form):
+    code: Code
+    observed_guide: Code | None = None
+
+
+class ExistingRack(Form):
+    code: Annotated[str, Field(pattern=r"^[A-Z0-9-]{1,12}$")]
+    site_code: Code
+    label: str = Field(min_length=2, max_length=120)
+    levels: int = Field(ge=1, le=9)
+    positions_per_level: int = Field(ge=1, le=20)
+    width: int = Field(gt=0, le=300)
+    height: int = Field(gt=0, le=300)
+    depth: int = Field(gt=0, le=300)
+    weight: Weight
+    accepts_fragile: bool = False
 
 
 class Release(ParcelRef):
@@ -300,9 +345,18 @@ class SiteChange(Form):
     label: str | None = Field(default=None, min_length=2, max_length=120)
     opening_time: time | None = None
     closing_time: time | None = None
+    sunday_opening_time: time | None = None
+    sunday_closing_time: time | None = None
+    holiday_opening_time: time | None = None
+    holiday_closing_time: time | None = None
     pickup_window_hours: int | None = Field(default=None, ge=1, le=168)
     website_url: str | None = Field(default=None, pattern=r"^https://[^\s]+$", max_length=300)
     active: bool | None = None
+
+
+class HolidayCreate(Form):
+    holiday: date
+    label: str = Field(min_length=2, max_length=120)
 
 
 class SiteCreate(Form):
@@ -310,15 +364,24 @@ class SiteCreate(Form):
     label: str = Field(min_length=2, max_length=120)
     city: Code
     site_type: Literal["terminal", "airport", "other"] = "terminal"
-    opening_time: time = time(6)
-    closing_time: time = time(22)
+    opening_time: time = time(7)
+    closing_time: time = time(20)
+    sunday_opening_time: time = time(7)
+    sunday_closing_time: time = time(16)
+    holiday_opening_time: time = time(7)
+    holiday_closing_time: time = time(16)
     pickup_window_hours: int = Field(default=24, ge=1, le=168)
     website_url: str | None = Field(default=None, pattern=r"^https://[^\s]+$", max_length=300)
 
     @model_validator(mode="after")
     def valid_hours(self):
-        if self.opening_time >= self.closing_time:
-            raise ValueError("La hora de cierre debe ser posterior a la apertura.")
+        for opening, closing in (
+            (self.opening_time, self.closing_time),
+            (self.sunday_opening_time, self.sunday_closing_time),
+            (self.holiday_opening_time, self.holiday_closing_time),
+        ):
+            if opening >= closing:
+                raise ValueError("La hora de cierre debe ser posterior a la apertura.")
         return self
 
 

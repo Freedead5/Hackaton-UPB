@@ -9,6 +9,7 @@ import qrcode
 from psycopg.types.json import Jsonb
 
 from app.application.notifications import Notifications
+from app.application.site_hours import is_open_at
 from app.application.shipments import Shipments
 from app.application.warehouse import OperationError
 from app.domain.logistics import classify, eligible, recommend_position, utcnow
@@ -70,6 +71,16 @@ class Storage(Shipments):
             self.store.event(parcel["guide"], "liberacion_carga_aerea", self.actor)
         return self.get(parcel["guide"])
 
+    def receive_piece(self, parcel):
+        if not parcel["arrived_at"] or parcel["status"] != "en_transito":
+            raise OperationError("Registra el arribo antes de confirmar la descarga de la pieza.")
+        if parcel.get("transport_mode") == "aereo" and not parcel.get("air_ready_at"):
+            raise OperationError("Confirma la liberación de la carga aérea antes de recibirla.")
+        if not parcel["received_at"]:
+            self.store.update("parcels", "guide", parcel["guide"], {"received_at": utcnow()})
+            self.store.event(parcel["guide"], "recepcion_pieza", self.actor)
+        return self.get(parcel["guide"])
+
     def verify(self, parcel, data):
         if parcel.get("transport_mode") == "aereo" and not parcel.get("air_ready_at"):
             raise OperationError("Confirma la liberación de la carga aérea antes de recibirla.")
@@ -94,13 +105,15 @@ class Storage(Shipments):
             "observations": data["observations"] or parcel["observations"],
         }
         if parcel["status"] in {"en_transito", "revision"}:
-            parcel = self.transition(parcel, "recibida_destino", "recepcion", received_at=utcnow(), **updates)
+            parcel = self.transition(parcel, "recibida_destino", "recepcion", received_at=parcel["received_at"] or utcnow(), **updates)
         else:
             self.store.update("parcels", "guide", parcel["guide"], updates)
             parcel = self.get(parcel["guide"])
         if review:
             parcel = self.transition(parcel, "revision", "revision")
             self.notices.send(parcel, "incidencia")
+        self.store.event(parcel["guide"], "verificacion_pieza", self.actor,
+                         notes="Requiere revisión" if review else "Verificación conforme")
         return parcel
 
     def recommend_storage(self, parcel):
@@ -243,11 +256,9 @@ class Storage(Shipments):
             raise OperationError("La encomienda debe estar disponible en un casillero compatible.")
         if not now < scheduled_at <= now + timedelta(days=30):
             raise OperationError("Elige una cita futura dentro de los próximos 30 días.", 422)
-        site = self.store.one("""
-            SELECT opening_time,closing_time,timezone FROM warehouses WHERE code=%s
-        """, (parcel["site_code"],))
-        local_time = scheduled_at.astimezone(ZoneInfo(site["timezone"])).time().replace(tzinfo=None)
-        if not site["opening_time"] <= local_time < site["closing_time"]:
+        site = self.store.one("SELECT timezone FROM warehouses WHERE code=%s", (parcel["site_code"],))
+        local_datetime = scheduled_at.astimezone(ZoneInfo(site["timezone"]))
+        if not is_open_at(self.store, parcel["site_code"], local_datetime):
             raise OperationError("La cita debe estar dentro del horario de atención de la sede.", 422)
         current = self.store.one("SELECT * FROM locker_appointments WHERE guide=%s", (parcel["guide"],))
         if current and (
@@ -292,6 +303,29 @@ class Storage(Shipments):
             UPDATE qr_tokens SET revoked_at=clock_timestamp()
             WHERE guide=%s AND used_at IS NULL AND revoked_at IS NULL
         """, (guide,))
+
+    def expire_locker_reservations(self):
+        expired = self.store.all("""
+            UPDATE locker_appointments a SET status='expired',updated_at=clock_timestamp()
+            WHERE a.status='scheduled' AND a.expires_at<=clock_timestamp()
+              AND EXISTS (
+                  SELECT 1 FROM parcels p
+                  WHERE p.guide=a.guide AND p.status='disponible' AND p.slot_code=a.slot_code
+              )
+            RETURNING a.guide,a.slot_code
+        """)
+        for appointment in expired:
+            self.revoke(appointment["guide"])
+            self.store.open_alert(appointment["guide"], "cita_casillero_vencida")
+            self.store.run("""
+                UPDATE capacity_requests SET status='vencida',expired_at=clock_timestamp()
+                WHERE guide=%s AND status='confirmada'
+            """, (appointment["guide"],))
+            self.store.event(
+                appointment["guide"], "cita_casillero_vencida", self.actor,
+                slot=appointment["slot_code"], actor_kind="sistema",
+            )
+        return len(expired)
 
     def issue(self, parcel):
         if (parcel["status"] != "disponible" or parcel["slot_kind"] != "casillero"
@@ -371,6 +405,7 @@ class Storage(Shipments):
             return {"guide": parcel["guide"], "slot_code": row["slot_code"], "opened": self.locker.get(row["slot_code"])["door_open"]}
         if not self.locker.open(row["slot_code"]):
             self.store.event(parcel["guide"], "fallo_apertura", self.actor, slot=row["slot_code"])
+            self.store.open_alert(parcel["guide"], "incidencia_falla_puerta")
             return {"opened": False, "error": "El controlador simulado informó un fallo de apertura."}
         self.store.event(parcel["guide"], "puerta_abierta", self.actor, slot=row["slot_code"],
                          actor_kind="autoservicio")
@@ -454,6 +489,8 @@ class Storage(Shipments):
             raise OperationError("La reserva venció. Traslada primero la encomienda a un rack.")
         if chosen["kind"] != "casillero":
             pickup_at = None
+            self.store.run("""UPDATE alerts SET resolved_at=clock_timestamp()
+                WHERE guide=%s AND kind='cita_casillero_vencida' AND resolved_at IS NULL""", (parcel["guide"],))
             self.store.run("""
                 UPDATE capacity_requests SET status='retornada_rack'
                 WHERE guide=%s AND status IN ('confirmada','vencida')

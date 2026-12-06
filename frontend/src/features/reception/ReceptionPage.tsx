@@ -59,6 +59,7 @@ function VerificationPanel({ initial, city, layout }: { initial: Shipment; city:
   const [selected, setSelected] = useState<string | null>(null)
   const [credential, setCredential] = useState<QR>()
   const [pickupAt, setPickupAt] = useState('')
+  const [depositReason, setDepositReason] = useState('')
   const action = useAction()
   const awaitingRelease = parcel.transport_mode === 'aereo' && !parcel.cargo_released_at
   const canAssign = parcel.destination === 'SCZ' && ['recibida_destino', 'espera_espacio'].includes(parcel.status)
@@ -66,7 +67,7 @@ function VerificationPanel({ initial, city, layout }: { initial: Shipment; city:
     ? '/reception/recommend-position/' + encodeURIComponent(parcel.guide) : null, 6000)
   const recommendation = recommendationQuery.data
   const choice = [recommendation?.recommended, ...(recommendation?.alternatives ?? [])].find((item) => item?.code === selected) ?? recommendation?.recommended
-  const canVerify = (parcel.status === 'en_transito' && Boolean(parcel.arrived_at))
+  const canVerify = (parcel.status === 'en_transito' && Boolean(parcel.received_at))
     || ['recibida_destino', 'revision', 'espera_espacio'].includes(parcel.status)
   const isReserved = parcel.status === 'pendiente_deposito'
   const stored = ['disponible', 'retiro_en_proceso'].includes(parcel.status)
@@ -96,7 +97,7 @@ function VerificationPanel({ initial, city, layout }: { initial: Shipment; city:
       return
     }
     const result = await action.act(() => post<ShipmentResult>('/reception/confirm-storage', {
-      guide: parcel.guide, present: true, closed: true,
+      guide: parcel.guide, present: true, closed: true, reason: depositReason.trim() || null,
       locker_pickup_at: parcel.slot_kind === 'casillero' && pickupAt ? pickupAt + ':00-04:00' : null,
     }))
     if (!result) return
@@ -125,6 +126,11 @@ function VerificationPanel({ initial, city, layout }: { initial: Shipment; city:
           if (result) invalidateOperations()
         }}>Confirmar liberación de carga</button>}
         {parcel.cargo_released_at && <p>Carga liberada el {formatDate(parcel.cargo_released_at)}</p>}
+        {parcel.status === 'en_transito' && parcel.arrived_at && !parcel.received_at && !awaitingRelease &&
+          <button type="button" className="secondary" disabled={action.busy} onClick={async () => {
+            if (await action.act(() => post('/reception/receive-piece', { guide: parcel.guide }))) invalidateOperations()
+          }}>Confirmar recepción física de la pieza</button>}
+        {parcel.received_at && <p className="muted">Recepción física {formatDate(parcel.received_at)}</p>}
         <form onSubmit={verify}>
           <fieldset disabled={!canVerify || awaitingRelease || action.busy}>
             <div className="fields four">
@@ -151,7 +157,7 @@ function VerificationPanel({ initial, city, layout }: { initial: Shipment; city:
           ['entregada', 'cancelada'].includes(parcel.status) ? 'La encomienda ya no necesita una posición.' :
             parcel.status === 'espera_espacio' && recommendation ? 'En cola de espera: todavía no hay espacio compatible.' :
             canAssign ? recommendation ? 'Sin espacio compatible. Puedes enviar la encomienda a la cola.' : 'Consultando posiciones compatibles…' :
-            canVerify ? 'Verifica la encomienda para obtener una recomendación.' : 'El bus debe llegar a destino para poder verificar la encomienda.'}</p>}
+            canVerify ? 'Verifica la encomienda para obtener una recomendación.' : 'Confirma el arribo y la recepción de la pieza para verificarla.'}</p>}
       {!canVerify && !isReserved && !stored && ['pendiente_transporte', 'asignada_bus', 'en_carga', 'en_transito'].includes(parcel.status)
         && <Link className="button secondary" to={'/buses?guia=' + encodeURIComponent(parcel.guide)}>Gestionar transporte</Link>}
       {slotCode && <div className="assignment-detail">
@@ -164,6 +170,7 @@ function VerificationPanel({ initial, city, layout }: { initial: Shipment; city:
         <option value="">Recomendación automática</option>{[recommendation.recommended, ...recommendation.alternatives].map((item) => item && <option value={item.code} key={item.code}>{item.code} · {item.kind}</option>)}
       </select></label> : null}
       <ErrorNotice message={action.error || recommendationQuery.error} />
+      {isReserved && <label>Motivo del depósito<input value={depositReason} maxLength={300} onChange={(event) => setDepositReason(event.target.value)} placeholder="Recepción regular" /></label>}
       {((recommendation && (choice || parcel.status !== 'espera_espacio')) || isReserved) && <button className="primary full" type="button" disabled={action.busy} onClick={() => { void store() }}>
         <Send size={17} /> {isReserved ? 'Confirmar almacenamiento y notificar' : choice ? 'Reservar posición' : 'Enviar a cola de espera'}
       </button>}
@@ -171,6 +178,8 @@ function VerificationPanel({ initial, city, layout }: { initial: Shipment; city:
       {parcel.status === 'disponible' && parcel.slot_kind === 'casillero' &&
         <CustomerPickupCode key={parcel.guide} guide={parcel.guide} kind="locker" />}
       {credential && <Credential credential={credential} onClose={() => setCredential(undefined)} />}
+      {stored && <div className="actions"><Link className="button secondary" to={'/almacen?posicion=' + encodeURIComponent(parcel.slot_code ?? '')}>Ver posición en almacén</Link>
+        <Link className="button secondary" to={'/retiro?guia=' + encodeURIComponent(parcel.guide)}>Abrir retiro</Link></div>}
     </Section>
   </div>
 }

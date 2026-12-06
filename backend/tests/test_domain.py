@@ -2,12 +2,18 @@ from datetime import date, timedelta
 
 import pytest
 
-from app.domain.logistics import classify, format_guide, recommend_position, suitable_departures, utcnow
+from app.domain.logistics import (
+    classify, format_guide, locker_compatible, recommend_position, suitable_departures, utcnow,
+)
 
 
 def parcel(**changes):
+    width = changes.get("width", 29)
+    height = changes.get("height", 16)
+    depth = changes.get("depth", 18)
     return {
-        "width": 29, "height": 22, "depth": 18, "weight": 2.4, "volume_cm3": 29 * 22 * 18,
+        "width": width, "height": height, "depth": depth, "weight": 2.4,
+        "volume_cm3": width * height * depth,
         "pieces": 1, "authorized": True, "fragile": False, "special_conditions": False,
         "requires_review": False, "can_rotate": False, "mode": "prepago", "balance": 0,
         "origin": "LPZ", "destination": "SCZ", "size": "pequeno",
@@ -17,17 +23,32 @@ def parcel(**changes):
 
 def slot(code, kind="rack", **changes):
     return {"code": code, "kind": kind, "state": "disponible", "city": "SCZ", "size": "pequeno",
-            "width": 40, "height": 40, "depth": 60, "opening_width": 39, "opening_height": 39,
-            "weight": 10, "accepts_fragile": False, "level": 3, "x": 0, "y": 0, **changes}
+            "width": 50, "height": 20, "depth": 60, "opening_width": 48, "opening_height": 18,
+            "opening_depth": 58, "weight": 10, "accepts_fragile": False, "level": 3,
+            "x": 0, "y": 0, **changes}
 
 
 def test_guide_format():
     assert format_guide("LPZ", date(2026, 12, 5), 1) == "LPZ-261205-0001"
 
 
-@pytest.mark.parametrize("width,expected", [(30,"pequeno"), (50,"mediano"), (90,"grande")])
-def test_classification(width, expected):
-    assert classify(parcel(width=width)) == expected
+@pytest.mark.parametrize(("dimensions", "weight", "expected"), [
+    ((48, 18, 58), 10, "pequeno"),
+    ((48, 38, 58), 15, "mediano"),
+    ((48, 58, 58), 25, "grande"),
+])
+def test_classification_and_locker_limits(dimensions, weight, expected):
+    candidate = parcel(width=dimensions[0], height=dimensions[1], depth=dimensions[2], weight=weight)
+    assert classify(candidate) == expected
+    assert locker_compatible(candidate)
+
+
+@pytest.mark.parametrize("candidate", [
+    parcel(width=49, height=18, depth=58),
+    parcel(width=48, height=58, depth=58, weight=25.1),
+])
+def test_locker_rejects_packages_outside_inner_clearance(candidate):
+    assert not locker_compatible(candidate)
 
 
 def test_orientation_opening_weight_enabled_and_destination():
@@ -36,16 +57,17 @@ def test_orientation_opening_weight_enabled_and_destination():
         slot("RESERVED", state="reservada"), slot("OTHER", city="LPZ"),
         slot("LIGHT", weight=1), slot("SMALL_OPENING", opening_height=10), slot("FIT"),
     ]
-    assert recommend_position(parcel(width=50), positions)["recommended"] is None
-    result = recommend_position(parcel(width=50, can_rotate=True), positions)
+    assert recommend_position(parcel(width=50, height=16, depth=18), positions)["recommended"] is None
+    result = recommend_position(parcel(width=50, height=16, depth=18, can_rotate=True), positions)
     assert result["recommended"]["code"] == "FIT"
     assert result["recommended"]["orientation"][2] == 50
     assert len(result["rejected"]) == 6
 
 
 def test_best_fit_locker_then_smallest_and_rack_for_payable():
-    options = [slot("R1"), slot("C-LARGE", "casillero", size="mediano", width=55),
-               slot("C-SMALL", "casillero", depth=50)]
+    options = [slot("R1"), slot("C-LARGE", "casillero", size="mediano", height=40,
+                              opening_height=38, weight=15),
+               slot("C-SMALL", "casillero")]
     assert recommend_position(parcel(), options)["recommended"]["code"] == "C-SMALL"
     assert recommend_position(parcel(mode="por_pagar", balance=45), options)["recommended"]["code"] == "R1"
     assert recommend_position(parcel(fragile=True), options)["recommended"] is None

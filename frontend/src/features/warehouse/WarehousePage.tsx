@@ -5,12 +5,12 @@ import { Box, Grid2X2, Layers, LockKeyhole, PackageOpen, RefreshCw, Send, Wareho
 import { Credential, ErrorNotice, Heading, History, Rows, SlotGrid, Status } from '../../components/OperationsUI'
 import { ShipmentDirectory } from '../../components/ShipmentDirectory'
 import { CustomerPickupCode, RackVisitInbox } from '../pickup/RackVisits'
-import { dimensions, formatDate, money, paymentMode, patch, post, shipmentLink, sizeLabel, useAction, useQuery } from '../../services/operations'
+import { del, dimensions, formatDate, money, paymentMode, patch, post, shipmentLink, sizeLabel, statusLabel, useAction, useQuery } from '../../services/operations'
 import type { Layout, Position, QR, Selection, Shipment, ShipmentResult, User } from '../../services/operations'
 
-type Summary = { total: number; disponible: number; ocupada: number; reservada: number; inhabilitada: number }
+type Summary = { total: number; disponible: number; ocupada: number; reservada: number; pendiente_liberacion: number; inhabilitada: number }
 type View = 'general' | 'rack' | 'casillero'
-const states = ['disponible', 'reservada', 'ocupada', 'inhabilitada'] as const
+const states = ['disponible', 'reservada', 'ocupada', 'pendiente_liberacion', 'inhabilitada'] as const
 
 export function WarehousePage({ initial = 'general', user }: { initial?: View; user: User }) {
   const [parameters] = useSearchParams()
@@ -28,29 +28,35 @@ export function WarehousePage({ initial = 'general', user }: { initial?: View; u
   const sites = useQuery<Site[]>('/sites')
   const commercial = useQuery<CommercialSummary>('/commercial/summary', 10000)
   const counts = summary.data
-  const assigned = (counts?.ocupada ?? 0) + (counts?.reservada ?? 0)
+  const assigned = (counts?.ocupada ?? 0) + (counts?.reservada ?? 0) + (counts?.pendiente_liberacion ?? 0)
   const ratio = counts?.total ? (assigned / counts.total) * 100 : 0
+  const lockerCountSummary = result.data
+    ? ['pequeno', 'mediano', 'grande'].map((size, index) =>
+      `${result.data?.lockers.filter((slot) => slot.size === size).length ?? 0} ${['S', 'M', 'L'][index]}`,
+    ).join(' · ')
+    : 'Cargando puertas'
   const filters = (slot: Position) => (size && slot.size !== size) || (state && slot.state !== state)
     || (mode && slot.mode !== mode) || (minAge && (!slot.stored_at || Date.now() - Date.parse(slot.stored_at) < Number(minAge) * 3_600_000))
   const highlight = (slot: Position) => select(slot.code)
   const refresh = () => { result.refresh(); summary.refresh(); detail.refresh(); queue.refresh() }
 
   return <>
-    <Heading title="Almacén" subtitle="Ocupación y movimientos de racks y casilleros inteligentes." icon={<Warehouse />} />
+    <Heading title="Almacén" subtitle="Trazabilidad de racks existentes y ocupación de casilleros inteligentes." icon={<Warehouse />} />
     <B2BOverview user={user} company={company.data} sites={sites.data ?? []} commercial={commercial.data}
       refresh={() => { sites.refresh(); commercial.refresh() }} />
+    {user.role === 'admin' && <RegisterRack sites={(sites.data ?? []).filter((site) => site.active && site.company_id === user.company_id)} refresh={refresh} />}
     <div className="workspace-list"><RackVisitInbox /></div>
     <div className="warehouse-toolbar">
       <div className="tabs">{([['general', 'Vista general', Grid2X2], ['rack', 'Racks', Layers], ['casillero', 'Casilleros', LockKeyhole]] as const).map(([key, label, Icon]) =>
         <button type="button" key={key} className={view === key ? 'primary' : 'secondary'} onClick={() => setView(key)}><Icon size={17} />{label}</button>)}</div>
       <div className="occupancy panel"><span>Ocupación general</span><progress value={assigned} max={counts?.total || 72} /><strong>{assigned} / {counts?.total ?? '—'} ({ratio.toFixed(1)} %)</strong></div>
-      <div className="summary-cells">{states.map((entry) => <div className="panel" key={entry}><Status value={entry} /><strong>{counts?.[entry] ?? '—'}</strong></div>)}</div>
+      <div className="summary-cells">{states.map((entry) => <div className="panel" key={entry}><Status value={entry} label={entry === 'disponible' ? 'Disponible' : undefined} /><strong>{counts?.[entry] ?? '—'}</strong></div>)}</div>
     </div>
     <div className="warehouse-layout">
       <div className="warehouse-main">
         <div className="warehouse-filters panel">
           <label>Tamaño<select value={size} onChange={(event) => setSize(event.target.value)}><option value="">Todos</option>{['pequeno', 'mediano', 'grande'].map((item) => <option key={item} value={item}>{sizeLabel(item)}</option>)}</select></label>
-          <label>Estado<select value={state} onChange={(event) => setState(event.target.value)}><option value="">Todos</option>{states.map((item) => <option key={item} value={item}>{item}</option>)}</select></label>
+          <label>Estado<select value={state} onChange={(event) => setState(event.target.value)}><option value="">Todos</option>{states.map((item) => <option key={item} value={item}>{statusLabel(item)}</option>)}</select></label>
           <label>Pago<select value={mode} onChange={(event) => setMode(event.target.value)}><option value="">Todos</option><option value="prepago">Prepago</option><option value="por_pagar">Por pagar</option></select></label>
           <label>Antigüedad<select value={minAge} onChange={(event) => setAge(event.target.value)}><option value="">Todas</option><option value="24">24 horas o más</option><option value="72">72 horas o más</option></select></label>
           <button type="button" className="secondary" onClick={refresh} aria-label="Actualizar almacén"><RefreshCw size={16} /></button>
@@ -59,14 +65,16 @@ export function WarehousePage({ initial = 'general', user }: { initial?: View; u
         <div className="warehouse-scene">
           {view !== 'casillero' && <div className="rack-wall">{result.data?.racks.map((rack) => <article className="steel-rack" key={rack.code}>
             <header><strong>{rack.label.toUpperCase()} ({rack.code})</strong><span>{rack.exterior_width} × {rack.exterior_height} × {rack.exterior_depth} cm</span></header>
-            {[3, 2, 1].map((level) => <SlotGrid key={level} positions={rack.positions.filter((position) => position.level === level)} active={active} onSelect={highlight} dim={(item) => Boolean(filters(item))} />)}
+            {[...new Set(rack.positions.map((position) => position.level))].sort((a, b) => (b ?? 0) - (a ?? 0)).map((level) =>
+              <SlotGrid key={level} positions={rack.positions.filter((position) => position.level === level)} active={active} onSelect={highlight} dim={(item) => Boolean(filters(item))} />)}
           </article>)}</div>}
           {view !== 'rack' && <article className="lockers-bank">
-            <header><LockKeyhole size={18} /><strong>Casilleros inteligentes</strong><span>12 pequeños · 8 medianos · 4 grandes</span></header>
-            {[1, 2].map((row) => <SlotGrid key={row} positions={result.data?.lockers.filter((item) => item.layout_row === row) ?? []} active={active} onSelect={highlight} dim={(item) => Boolean(filters(item))} />)}
+            <header><LockKeyhole size={18} /><strong>Casilleros inteligentes</strong><span>{lockerCountSummary} · dimensiones interiores 50 × 20/40/60 × 60 cm</span></header>
+            {[...new Set(result.data?.lockers.map((position) => position.layout_row))].sort((a, b) => a - b).map((row) =>
+              <SlotGrid key={row} positions={result.data?.lockers.filter((item) => item.layout_row === row) ?? []} active={active} onSelect={highlight} dim={(item) => Boolean(filters(item))} />)}
           </article>}
         </div>
-        <div className="legend">{states.map((entry) => <Status key={entry} value={entry} />)}</div>
+        <div className="legend">{states.map((entry) => <Status key={entry} value={entry} label={entry === 'disponible' ? 'Disponible' : undefined} />)}</div>
         {queue.data?.length ? <div className="panel queue-panel"><strong>Cola de almacenamiento · {queue.data.length}</strong>
           <ul>{queue.data.map((item) => <li key={item.guide}><Link to={'/recepcion?guia=' + encodeURIComponent(item.guide)}>
             {item.guide}</Link> · {dimensions(item)}</li>)}</ul></div> : null}
@@ -85,8 +93,42 @@ export function WarehousePage({ initial = 'general', user }: { initial?: View; u
 }
 
 type Site = {
-  code: string; label: string; site_type: string; opening_time: string; closing_time: string
+  code: string; label: string; company_id: string; site_type: string; opening_time: string; closing_time: string
+  sunday_opening_time: string; sunday_closing_time: string
+  holiday_opening_time: string; holiday_closing_time: string
   pickup_window_hours: number; active: boolean; website_url: string | null
+}
+type Holiday = { site_code: string; holiday: string; label: string }
+
+function RegisterRack({ sites, refresh }: { sites: Site[]; refresh: () => void }) {
+  const action = useAction()
+  const [saved, setSaved] = useState('')
+  return <details className="panel portal-record"><summary>Codificar un rack existente</summary>
+    <form className="stack" onSubmit={async (event) => {
+      event.preventDefault()
+      const form = event.currentTarget
+      const data = Object.fromEntries(new FormData(form))
+      const result = await action.act(() => post<{ code: string; positions: number }>('/racks', {
+        ...data, code: String(data.code).toUpperCase(), accepts_fragile: data.accepts_fragile === 'on',
+      }))
+      if (result) { form.reset(); refresh(); setSaved(`${result.code} guardado con ${result.positions} posiciones.`) }
+    }}>
+      <div className="fields two">
+        <label>Sede<select name="site_code" required><option value="">Seleccionar sede</option>{sites.map((site) => <option key={site.code} value={site.code}>{site.label}</option>)}</select></label>
+        <label>Código único del rack<input name="code" maxLength={12} required /></label>
+        <label>Nombre<input name="label" required /></label>
+        <label>Niveles<input name="levels" type="number" min="1" max="9" defaultValue="3" required /></label>
+        <label>Posiciones por nivel<input name="positions_per_level" type="number" min="1" max="20" defaultValue="4" required /></label>
+        {(['width', 'height', 'depth', 'weight'] as const).map((key, i) => <label key={key}>
+          {['Ancho útil (cm)', 'Alto útil (cm)', 'Fondo útil (cm)', 'Peso máximo (kg)'][i]} por posición
+          <input name={key} type="number" min="1" max={key === 'weight' ? undefined : 300} required /></label>)}
+      </div>
+      <label className="check-line"><input name="accepts_fragile" type="checkbox" /> Admite piezas frágiles</label>
+      <button className="primary" disabled={action.busy}>Guardar rack y posiciones</button>
+    </form>
+    {saved && <p className="banner success" role="status">{saved}</p>}
+    <ErrorNotice message={action.error} />
+  </details>
 }
 type CommercialSummary = {
   eligible_requests: number; confirmed_reservations: number; no_capacity_requests: number
@@ -102,9 +144,14 @@ function B2BOverview({ user, company, sites, commercial, refresh }: {
 }) {
   const [siteCode, setSiteCode] = useState(user.site_code)
   const site = sites.find((item) => item.code === siteCode)
-  const [hours, setHours] = useState({ opening: '06:00', closing: '22:00', pickup: 24 })
+  const ownsSite = site?.company_id === user.company_id
+  const [hours, setHours] = useState({
+    opening: '07:00', closing: '20:00', sundayOpening: '07:00', sundayClosing: '16:00',
+    holidayOpening: '07:00', holidayClosing: '16:00', pickup: 24,
+  })
+  const [holidayDraft, setHolidayDraft] = useState({ holiday: '', label: '' })
   const [bank, setBank] = useState({ module: 'NEW-BANK', label: 'Nueva ampliación', small: 0, medium: 0, large: 0 })
-  const [contract, setContract] = useState({ capacity: 24, monthly: '4800', setup: '0', pickup: '0' })
+  const [contract, setContract] = useState({ capacity: 24, monthly: '850', setup: '28500', pickup: '0' })
   const action = useAction()
   const [window] = useState(() => {
     const start = new Date(Date.now() + 5 * 60_000)
@@ -112,12 +159,19 @@ function B2BOverview({ user, company, sites, commercial, refresh }: {
   })
   const availability = useQuery<{
     available_by_size: Record<string, number>; opening_time: string; closing_time: string
+    sunday_opening_time: string; sunday_closing_time: string
+    holiday_opening_time: string; holiday_closing_time: string
     pickup_window_hours: number; no_capacity_reason: string | null
   }>(site ? `/sites/${encodeURIComponent(site.code)}/availability?start_at=${encodeURIComponent(window.start)}&end_at=${encodeURIComponent(window.end)}` : null, 15000)
+  const holidays = useQuery<Holiday[]>(site ? `/sites/${encodeURIComponent(site.code)}/holidays` : null)
 
   useEffect(() => {
     if (site) setHours({
       opening: site.opening_time.slice(0, 5), closing: site.closing_time.slice(0, 5),
+      sundayOpening: site.sunday_opening_time.slice(0, 5),
+      sundayClosing: site.sunday_closing_time.slice(0, 5),
+      holidayOpening: site.holiday_opening_time.slice(0, 5),
+      holidayClosing: site.holiday_closing_time.slice(0, 5),
       pickup: site.pickup_window_hours,
     })
   }, [site])
@@ -126,9 +180,32 @@ function B2BOverview({ user, company, sites, commercial, refresh }: {
     event.preventDefault()
     if (!site) return
     const result = await action.act(() => patch<Site>(`/sites/${encodeURIComponent(site.code)}`, {
-      opening_time: hours.opening, closing_time: hours.closing, pickup_window_hours: hours.pickup,
+      opening_time: hours.opening, closing_time: hours.closing,
+      sunday_opening_time: hours.sundayOpening, sunday_closing_time: hours.sundayClosing,
+      holiday_opening_time: hours.holidayOpening, holiday_closing_time: hours.holidayClosing,
+      pickup_window_hours: hours.pickup,
     }))
-    if (result) refresh()
+    if (result) { refresh(); availability.refresh() }
+  }
+
+  async function addHoliday(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!site) return
+    const result = await action.act(() => post<Holiday>(
+      `/sites/${encodeURIComponent(site.code)}/holidays`, holidayDraft,
+    ))
+    if (result) {
+      setHolidayDraft({ holiday: '', label: '' })
+      holidays.refresh()
+    }
+  }
+
+  async function removeHoliday(holiday: string) {
+    if (!site) return
+    const result = await action.act(() => del<{ removed: boolean }>(
+      `/sites/${encodeURIComponent(site.code)}/holidays/${encodeURIComponent(holiday)}`,
+    ))
+    if (result) holidays.refresh()
   }
 
   async function expand(event: FormEvent<HTMLFormElement>) {
@@ -154,7 +231,7 @@ function B2BOverview({ user, company, sites, commercial, refresh }: {
 
   return <section className="panel stack">
     <div className="split"><div><h2>{company?.name ?? 'Empresa'}</h2>
-      <p className="muted">{site?.label ?? user.site_code} · Horario de atención: {site?.opening_time?.slice(0, 5) ?? '—'}–{site?.closing_time?.slice(0, 5) ?? '—'} · Retiro: {site?.pickup_window_hours ?? 24} h</p>
+      <p className="muted">{site?.label ?? user.site_code} · L–S {site?.opening_time?.slice(0, 5) ?? '—'}–{site?.closing_time?.slice(0, 5) ?? '—'} · D {site?.sunday_opening_time?.slice(0, 5) ?? '—'}–{site?.sunday_closing_time?.slice(0, 5) ?? '—'} · Festivos {site?.holiday_opening_time?.slice(0, 5) ?? '—'}–{site?.holiday_closing_time?.slice(0, 5) ?? '—'} · Retiro: {site?.pickup_window_hours ?? 24} h</p>
       {company?.website_url && <a href={company.website_url} target="_blank" rel="noreferrer">Web de la empresa</a>}</div>
       <span className="badge">{commercial?.door_control === 'simulado' ? 'Control de puertas simulado' : 'Control de puertas operativo'}</span>
     </div>
@@ -175,22 +252,40 @@ function B2BOverview({ user, company, sites, commercial, refresh }: {
       {availability.data && <div className="actions">
         {Object.entries(availability.data.available_by_size).map(([size, quantity]) =>
           <span className="badge" key={size}>{sizeLabel(size)}: {quantity}</span>)}
-        <span className="muted">{availability.data.opening_time.slice(0, 5)}–{availability.data.closing_time.slice(0, 5)} · retiro hasta {availability.data.pickup_window_hours} h</span>
+        <span className="muted">L–S {availability.data.opening_time.slice(0, 5)}–{availability.data.closing_time.slice(0, 5)} · D {availability.data.sunday_opening_time.slice(0, 5)}–{availability.data.sunday_closing_time.slice(0, 5)} · Festivos {availability.data.holiday_opening_time.slice(0, 5)}–{availability.data.holiday_closing_time.slice(0, 5)} · retiro hasta {availability.data.pickup_window_hours} h</span>
       </div>}
       {availability.data?.no_capacity_reason && <p className="banner info">Sin cupo de casillero compatible en esta franja; ofrece otra franja o retiro asistido.</p>}
       <ErrorNotice message={availability.error} />
     </div>
-    {sites.length > 1 && <label>Sede de trabajo<select value={siteCode} onChange={(event) => setSiteCode(event.target.value)}>
+    {sites.length > 1 && <label>Sede de trabajo<select value={siteCode ?? ''} onChange={(event) => setSiteCode(event.target.value)}>
       {sites.filter((item) => item.active).map((item) => <option value={item.code} key={item.code}>{item.label}</option>)}
     </select></label>}
     {site && <div className="fields two">
-      {user.role === 'admin' && <>
+      {user.role === 'admin' && ownsSite && <>
         <form className="fields two" onSubmit={(event) => { void saveHours(event) }}>
           <h3>Configurar sede y retiro</h3>
           <label>Abre<input type="time" required value={hours.opening} onChange={(event) => setHours({ ...hours, opening: event.target.value })} /></label>
           <label>Cierra<input type="time" required value={hours.closing} onChange={(event) => setHours({ ...hours, closing: event.target.value })} /></label>
+          <label>Domingos · abre<input type="time" required value={hours.sundayOpening} onChange={(event) => setHours({ ...hours, sundayOpening: event.target.value })} /></label>
+          <label>Domingos · cierra<input type="time" required value={hours.sundayClosing} onChange={(event) => setHours({ ...hours, sundayClosing: event.target.value })} /></label>
+          <label>Feriados registrados · abre<input type="time" required value={hours.holidayOpening} onChange={(event) => setHours({ ...hours, holidayOpening: event.target.value })} /></label>
+          <label>Feriados registrados · cierra<input type="time" required value={hours.holidayClosing} onChange={(event) => setHours({ ...hours, holidayClosing: event.target.value })} /></label>
           <label>Ventana de retiro (horas)<input type="number" min="1" max="168" value={hours.pickup} onChange={(event) => setHours({ ...hours, pickup: Number(event.target.value) })} /></label>
-          <button className="secondary" disabled={action.busy}>Guardar horario</button>
+          <button className="secondary" disabled={action.busy}>Guardar horario de acceso</button>
+        </form>
+        <form className="fields two" onSubmit={(event) => { void addHoliday(event) }}>
+          <h3>Feriados de la sede</h3>
+          <label>Fecha<input type="date" required value={holidayDraft.holiday}
+            onChange={(event) => setHolidayDraft({ ...holidayDraft, holiday: event.target.value })} /></label>
+          <label>Nombre<input required maxLength={120} value={holidayDraft.label}
+            onChange={(event) => setHolidayDraft({ ...holidayDraft, label: event.target.value })} /></label>
+          <button className="secondary" disabled={action.busy}>Agregar feriado</button>
+          {holidays.data?.map((item) => <div className="split" key={item.holiday}>
+            <span>{item.holiday.slice(0, 10)} · {item.label}</span>
+            <button type="button" className="secondary" disabled={action.busy}
+              onClick={() => { void removeHoliday(item.holiday.slice(0, 10)) }}>Quitar</button>
+          </div>)}
+          <ErrorNotice message={holidays.error} />
         </form>
         <form className="fields two" onSubmit={(event) => { void expand(event) }}>
           <h3>Ampliar banco (sin borrar historial)</h3>
@@ -226,8 +321,11 @@ function PositionDetail({ detail, refresh }: { detail: Selection; refresh: () =>
   const action = useAction()
   return <div className="panel-body stack">
     <Rows entries={[
-      ['Estado', <Status value={position.state} />], ['Tipo', position.kind === 'rack' ? 'Rack' : 'Casillero inteligente'],
-      ['Tamaño', sizeLabel(position.size)], ['Dimensiones útiles', dimensions(position)], ['Peso máximo', position.weight + ' kg'],
+      ['Estado', <Status value={position.state} label={position.state === 'disponible' ? 'Disponible' : undefined} />], ['Tipo', position.kind === 'rack' ? 'Rack' : 'Casillero inteligente'],
+      ['Tamaño', sizeLabel(position.size)],
+      ['Interior', dimensions(position)],
+      ['Abertura útil', `${position.opening_width} × ${position.opening_height} × ${position.opening_depth} cm`],
+      ['Peso máximo', position.weight + ' kg'],
     ]} />
     {shipment && <>
       <h3>Información de la encomienda</h3>
@@ -258,10 +356,32 @@ function PositionDetail({ detail, refresh }: { detail: Selection; refresh: () =>
         <CustomerPickupCode guide={shipment.guide} kind="locker" />}
       {move && <form className="inline-form" onSubmit={async (event) => {
         event.preventDefault()
-        const result = await action.act(() => post<ShipmentResult>('/warehouse/reassign', { guide: shipment.guide, code: destination.trim().toUpperCase(), confirmed: true }))
+        const reason = new FormData(event.currentTarget).get('reason')
+        const result = await action.act(() => post<ShipmentResult>('/warehouse/reassign', { guide: shipment.guide, code: destination.trim().toUpperCase(), confirmed: true, reason }))
         if (result) { setCredential(result.credential ?? undefined); setMove(false); refresh() }
       }}><label>Nueva posición<input required value={destination} onChange={(event) => setDestination(event.target.value)} placeholder="R1-N2-A" /></label>
+        <label>Motivo del traslado<input name="reason" required maxLength={300} /></label>
         <button className="secondary" disabled={action.busy}>Confirmar traslado</button></form>}
+      <details><summary>Registrar incidencia o verificar ubicación física</summary>
+        <form className="stack" onSubmit={async (event) => {
+          event.preventDefault()
+          const form = event.currentTarget
+          if (await action.act(() => post('/warehouse/incidents', { ...Object.fromEntries(new FormData(form)), guide: shipment.guide }))) {
+            form.reset(); setMessage('Incidencia registrada.'); refresh()
+          }
+        }}>
+          <label>Tipo<select name="reason"><option value="falla_puerta">Falla de puerta</option><option value="discrepancia_ubicacion">Discrepancia de ubicación</option><option value="otro">Otra incidencia</option></select></label>
+          <label>Detalle<input name="notes" minLength={3} maxLength={300} required /></label>
+          <button className="secondary" disabled={action.busy}>Guardar incidencia</button>
+        </form>
+        {position.state !== 'reservada' && <form className="stack portal-record" onSubmit={async (event) => {
+          event.preventDefault()
+          const guide = new FormData(event.currentTarget).get('observed_guide')?.toString().trim().toUpperCase()
+          const result = await action.act(() => post<{ matched: boolean }>('/warehouse/location-counts', { code: position.code, observed_guide: guide || null }))
+          if (result) { setMessage(result.matched ? 'Conteo correcto.' : 'Discrepancia registrada.'); refresh() }
+        }}><label>Guía observada en esta posición<input name="observed_guide" placeholder="Deja vacío si está desocupada" /></label>
+          <button className="secondary" disabled={action.busy}>Guardar verificación física</button></form>}
+      </details>
       {shipment.status === 'pendiente_deposito' && <button type="button" className="primary full" disabled={action.busy} onClick={async () => {
         const result = await action.act(() => post('/warehouse/release', { guide: shipment.guide, empty: true }))
         if (result) refresh()

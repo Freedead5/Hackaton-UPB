@@ -35,9 +35,27 @@ def orientations(parcel):
     return sorted(set(permutations(dimensions))) if parcel["can_rotate"] else [dimensions]
 
 
+LOCKER_LIMITS = {
+    "pequeno": (48, 18, 58, 10),
+    "mediano": (48, 38, 58, 15),
+    "grande": (48, 58, 58, 25),
+}
+
+
+def locker_compatible(parcel):
+    return any(
+        parcel["weight"] <= weight and any(
+            all(value <= limit for value, limit in zip(axes, dimensions))
+            for axes in orientations(parcel)
+        )
+        for dimensions, weight in ((limits[:3], limits[3]) for limits in LOCKER_LIMITS.values())
+    )
+
+
 def classify(parcel):
-    for label, limits in (("pequeno", (40, 40, 60)), ("mediano", (60, 45, 60))):
-        if any(all(value <= limit for value, limit in zip(axes, limits)) for axes in orientations(parcel)):
+    for label, limits in LOCKER_LIMITS.items():
+        if any(all(value <= limit for value, limit in zip(axes, limits[:3]))
+               for axes in orientations(parcel)):
             return label
     return "grande"
 
@@ -48,7 +66,7 @@ def eligible(parcel):
         or (parcel["mode"] == "cuenta_corporativa" and parcel.get("corporate_account_eligible", False))
     )
     return (
-        payment_authorized and parcel["weight"] < 30 and parcel["size"] != "grande"
+        payment_authorized and locker_compatible(parcel)
         and parcel.get("service_type", "encomienda") == "encomienda"
         and not parcel.get("is_moving", False) and parcel["pieces"] == 1
         and parcel["authorized"] and not any(parcel[key] for key in (
@@ -75,9 +93,10 @@ def recommend_position(parcel, positions):
         else:
             usable_width = min(slot["width"], float(slot["opening_width"]))
             usable_height = min(slot["height"], float(slot["opening_height"]))
+            usable_depth = min(slot["depth"], float(slot.get("opening_depth", slot["depth"])))
             axes = next((axes for axes in orientations(parcel)
                          if axes[0] <= usable_width and axes[1] <= usable_height
-                         and axes[2] <= slot["depth"]), None)
+                         and axes[2] <= usable_depth), None)
             if axes is None:
                 reason = "Las dimensiones o la abertura resultan insuficientes"
         if reason:

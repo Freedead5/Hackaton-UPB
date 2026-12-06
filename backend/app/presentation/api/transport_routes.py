@@ -1,4 +1,6 @@
 from datetime import timedelta
+from fastapi.encoders import jsonable_encoder
+from psycopg.types.json import Jsonb
 from hashlib import sha256
 from typing import Literal
 from urllib.parse import urlparse
@@ -12,10 +14,10 @@ from app.application.warehouse import OperationError
 from app.domain.logistics import utcnow
 from app.presentation.api.dependencies import operation
 from app.presentation.api.operations_schemas import (
-    Bus, BusChange, Departure, Login, Notice, Person, ScheduleImport, Shipment, ShipmentChange, Trace,
+    Bus, BusChange, Departure, DepartureChange, Login, Notice, Person, ScheduleImport, Shipment, ShipmentChange, Trace,
     TransportRequest,
 )
-from app.security import operator, require, token_for, valid_password
+from app.security import authenticated_operator, operator, require, token_for, valid_password
 
 router = APIRouter()
 
@@ -36,7 +38,7 @@ def login(body: Login, request: Request):
 
 
 @router.get("/auth/me", tags=["Autenticación"])
-def me(user=Depends(operator)):
+def me(user=Depends(authenticated_operator)):
     return user
 
 
@@ -169,18 +171,30 @@ def tracking(guide: str, request: Request):
 
 @router.post("/buses", status_code=201, tags=["Buses"])
 def add_bus(body: Bus, request: Request, user=Depends(require("envios"))):
-    raise OperationError("No se crean transportes manualmente. Importa una programación oficial autorizada.", 405)
+    if body.transport_mode != "terrestre":
+        raise OperationError("El piloto registra solamente buses terrestres.", 422)
+    with operation(request, user, write=True) as ops:
+        company = ops.store.tenant()["company_id"]
+        key = ops.store.insert("buses", {
+            **body.model_dump(), "company_id": company, "source_kind": "registered",
+            "capacity_confirmed": True, "plate_confirmed": True,
+        })
+        return ops.store.one("SELECT * FROM buses WHERE id=%s AND company_id=%s", (key, company))
 
 
 @router.get("/buses", tags=["Buses"])
 def buses(request: Request, _=Depends(operator)):
     with operation(request) as ops:
-        return ops.store.all("SELECT * FROM buses ORDER BY code")
+        return ops.store.all("SELECT * FROM buses WHERE company_id=%s AND transport_mode='terrestre' ORDER BY code",
+                             (ops.store.tenant()["company_id"],))
 
 
 @router.patch("/buses/{bus_id}", tags=["Buses"])
 def update_bus(bus_id: int, body: BusChange, request: Request, user=Depends(require("envios"))):
     with operation(request, user, write=True) as ops:
+        if not ops.store.one("SELECT id FROM buses WHERE id=%s AND company_id=%s",
+                             (bus_id, ops.store.tenant()["company_id"])):
+            raise OperationError("No se encontró el bus en tu empresa.", 404)
         changes = body.model_dump(exclude_none=True)
         if {"max_weight_kg", "max_volume_cm3"}.intersection(changes):
             changes["capacity_confirmed"] = True
@@ -202,15 +216,72 @@ def update_bus(bus_id: int, body: BusChange, request: Request, user=Depends(requ
 
 @router.post("/departures", status_code=201, tags=["Buses"])
 def add_departure(body: Departure, request: Request, user=Depends(require("envios"))):
-    raise OperationError("No se programan salidas manualmente. Importa una programación oficial autorizada.", 405)
+    if body.scheduled_at <= utcnow():
+        raise OperationError("Registra una hora de salida futura.", 422)
+    with operation(request, user, write=True) as ops:
+        company = ops.store.tenant()["company_id"]
+        if not ops.store.one("""
+            SELECT id FROM buses WHERE id=%s AND company_id=%s AND transport_mode='terrestre'
+            AND enabled AND capacity_confirmed
+        """, (body.bus_id, company)):
+            raise OperationError("Selecciona un bus habilitado de tu empresa.", 422)
+        if not all(ops.store.one("SELECT code FROM destinations WHERE code=%s", (city,))
+                   for city in (body.origin, body.destination)):
+            raise OperationError("Selecciona ciudades registradas.", 422)
+        values = body.model_dump() | {"company_id": company, "source_kind": "registered"}
+        departure_id = ops.store.insert("departures", values)
+        trip_event(ops, departure_id, user["id"], "viaje_registrado", values)
+        return ops.store.trip(departure_id)
+
+
+def trip_event(ops, departure_id, actor, action, details):
+    ops.store.insert("trip_events", {
+        "departure_id": departure_id, "operator_id": actor, "action": action,
+        "details": Jsonb(jsonable_encoder(details)),
+    })
+
+
+@router.get("/managed-departures", tags=["Buses"])
+def managed_departures(request: Request, _=Depends(operator)):
+    with operation(request) as ops:
+        return ops.store.trips(company_id=ops.store.tenant()["company_id"], transport_mode="terrestre", limit=200)
+
+
+@router.patch("/departures/{departure_id}", tags=["Buses"])
+def edit_departure(departure_id: int, body: DepartureChange, request: Request,
+                   user=Depends(require("envios"))):
+    if body.scheduled_at <= utcnow():
+        raise OperationError("Registra una hora de salida futura.", 422)
+    with operation(request, user, write=True) as ops:
+        trip = ops.store.trip(departure_id)
+        if not trip or trip["company_id"] != ops.store.tenant()["company_id"]:
+            raise OperationError("No se encontró el viaje en tu empresa.", 404)
+        if trip["status"] != "programada" or body.parcel_limit < trip["parcel_count"]:
+            raise OperationError("Solo puedes editar un viaje programado y conservar el cupo ya utilizado.")
+        if trip["parcel_count"] and body.scheduled_at < utcnow() + timedelta(hours=2):
+            raise OperationError("El viaje con guías vinculadas debe mantener dos horas de anticipación.")
+        changes = body.model_dump()
+        ops.store.update("departures", "id", departure_id, changes | {"last_updated_at": utcnow()})
+        trip_event(ops, departure_id, user["id"], "viaje_editado", changes)
+        return ops.store.trip(departure_id)
+
+
+@router.get("/departures/{departure_id}/history", tags=["Buses"])
+def trip_history(departure_id: int, request: Request, _=Depends(operator)):
+    with operation(request) as ops:
+        return ops.store.all("""
+            SELECT e.id,e.action,e.details,e.occurred_at,o.name AS operator
+            FROM trip_events e JOIN operators o ON o.id=e.operator_id
+            WHERE e.departure_id=%s ORDER BY e.occurred_at DESC,e.id DESC
+        """, (departure_id,))
 
 
 @router.get("/transport-operators", tags=["Buses"])
-def transport_operators(request: Request, mode: Literal["terrestre", "aereo"],
+def transport_operators(request: Request, mode: Literal["terrestre", "aereo"] = "terrestre",
                         _=Depends(operator)):
     with operation(request) as ops:
         return ops.store.all("""
-            SELECT id,name,website_url,transport_modes,schedule_docs_url,schedule_access_status
+            SELECT id,name,logo_path,website_url,transport_modes,schedule_docs_url,schedule_access_status
             FROM companies WHERE active AND transport_modes @> ARRAY[%s]::TEXT[]
             ORDER BY name
         """, (mode,))
@@ -220,12 +291,19 @@ def transport_operators(request: Request, mode: Literal["terrestre", "aereo"],
 def import_transport_schedules(body: ScheduleImport, request: Request, user=Depends(require())):
     now = utcnow()
     with operation(request, user, write=True) as ops:
+        company_id = ops.store.tenant()["company_id"]
+        if body.carrier_company_id != company_id:
+            raise OperationError("Solo puedes importar archivos de programación de tu empresa.", 403)
+        if not ops.store.one("SELECT id FROM companies WHERE id=%s AND active", (company_id,)):
+            raise OperationError("La empresa no está habilitada para importar nuevas salidas.", 403)
         carrier = ops.store.one("""
             SELECT id,name,website_url,schedule_docs_url,transport_modes FROM companies
             WHERE id=%s AND active
         """, (body.carrier_company_id,))
         if not carrier:
             raise OperationError("No se encontró una empresa transportadora activa.", 404)
+        if any(entry.transport_mode != "terrestre" for entry in body.departures):
+            raise OperationError("La operación y las importaciones actuales son únicamente terrestres.", 422)
         host = (urlparse(body.source_url).hostname or "").lower()
         official_hosts = {
             (urlparse(source).hostname or "").lower()
@@ -269,6 +347,8 @@ def import_transport_schedules(body: ScheduleImport, request: Request, user=Depe
                 SELECT * FROM buses WHERE company_id=%s AND code=%s
             """, (carrier["id"], identity))
             has_capacity = entry.max_weight_kg is not None and entry.max_volume_cm3 is not None
+            if old_bus and old_bus["source_kind"] == "registered":
+                raise OperationError("El archivo usa un código de bus registrado manualmente.", 409)
             if old_bus:
                 bus_values = {
                     "transport_mode": mode, "website_url": carrier["website_url"],
@@ -336,7 +416,7 @@ def departures(request: Request, origin: str | None = None, destination: str | N
         earliest = utcnow() + timedelta(hours=2)
         return ops.store.trips(
             origin, destination, status, limit, offset, carrier_company_id, mode,
-            earliest, available_only=True,
+            earliest, available_only=True, has_capacity=True,
         )
 
 
@@ -380,6 +460,9 @@ def progress_departure(departure_id: int, action: str, request: Request,
     if action not in {"load", "depart", "arrive", "cancel"}:
         raise OperationError("Operación de bus desconocida.", 404)
     with operation(request, user, write=True) as ops:
+        current = ops.store.trip(departure_id)
+        if not current or current["company_id"] != ops.store.tenant()["company_id"]:
+            raise OperationError("No se encontró el viaje en tu empresa.", 404)
         if action == "cancel":
             trip = ops.store.trip(departure_id)
             if not trip or trip["status"] not in {"programada", "en_carga"}:
@@ -391,8 +474,11 @@ def progress_departure(departure_id: int, action: str, request: Request,
                     })
                     ops.store.event(parcel["guide"], "bus_cancelado", user["id"], parcel["status"], "pendiente_transporte")
             ops.store.update("departures", "id", departure_id, {"status": "cancelada"})
+            trip_event(ops, departure_id, user["id"], "cancelada", {})
             return ops.store.trip(departure_id)
         trip = ops.update_trip(departure_id, action)
+        if current["status"] != trip["status"]:
+            trip_event(ops, departure_id, user["id"], trip["status"], {})
         if action == "depart":
             for parcel in ops.store.trip_parcels(departure_id):
                 if parcel["status"] == "en_transito":

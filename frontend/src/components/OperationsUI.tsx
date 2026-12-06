@@ -19,11 +19,11 @@ export function ErrorNotice({ message }: { message: string }) {
   return message ? <p className="banner error" role="alert">{message}</p> : null
 }
 
-export function Status({ value }: { value: string }) {
+export function Status({ value, label }: { value: string; label?: string }) {
   const tone = ['disponible', 'llegada', 'simulada', 'pagado', 'entregada', 'libre'].includes(value) ? 'green'
-    : ['ocupada', 'cancelada', 'critica'].includes(value) ? 'red'
+    : ['ocupada', 'cancelada', 'critica', 'pendiente_liberacion'].includes(value) ? 'red'
       : ['reservada', 'pendiente_deposito', 'revision', 'en_carga', 'advertencia', 'pendiente'].includes(value) ? 'amber' : 'neutral'
-  return <span className={'status ' + tone}>{statusLabel(value)}</span>
+  return <span className={'status ' + tone}>{label ?? statusLabel(value)}</span>
 }
 
 export function Rows({ entries }: { entries: Array<[string, ReactNode]> }) {
@@ -112,11 +112,11 @@ export function SlotGrid({ positions, active, onSelect, className = '', dim }: {
   className?: string; dim?: (position: Position) => boolean
 }) {
   return <div className={'slot-grid ' + className}>{positions.map((position) => <button
-    key={position.code} type="button" aria-label={position.code + ' · ' + statusLabel(position.state)}
+    key={position.code} type="button" aria-label={position.code + ' · ' + (position.state === 'disponible' ? 'Disponible' : statusLabel(position.state))}
     aria-pressed={active === position.code} disabled={!onSelect} onClick={() => onSelect?.(position)}
     className={`slot ${position.state}${active === position.code ? ' selected' : ''}${dim?.(position) ? ' dim' : ''}`}
     style={{ flexGrow: Number(position.relative_width) }}>
     <strong>{position.code}</strong>
-    {position.state === 'ocupada' && <span className="parcel-box" aria-hidden="true" />}
+    {['ocupada', 'pendiente_liberacion'].includes(position.state) && <span className="parcel-box" aria-hidden="true" />}
   </button>)}</div>
 }

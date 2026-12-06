@@ -2,19 +2,20 @@ import { useCallback, useEffect, useState } from 'react'
 
 export type User = {
   id: number; username: string; name: string; role: 'admin' | 'envios' | 'recepcion' | 'ventanilla'
-  company_id: string; site_code: string
+  company_id: string | null; site_code: string | null
 }
 export type City = { code: string; name: string; province: boolean }
 export type TransportMode = 'terrestre' | 'aereo'
 export const transportLabels: Record<TransportMode, string> = { terrestre: 'Terrestre', aereo: 'Aéreo' }
 export type TransportOperator = {
-  id: string; name: string; website_url: string | null; transport_modes: TransportMode[]
+  id: string; name: string; website_url: string | null; logo_path?: string | null; transport_modes: TransportMode[]
   schedule_docs_url: string | null; schedule_access_status: 'access_pending' | 'public_import' | 'api_enabled'
 }
 export type CorporateAccount = { code: string; name: string; active: boolean; locker_eligible: boolean }
 export const cityOptions = (cities: City[] = [], province = false) => cities.filter((city) => city.province === province)
 export type Quote = {
-  transport_mode: TransportMode; operator: string; source: string; total: string
+  transport_mode: TransportMode; service_type: 'encomienda' | 'carga'; is_moving: boolean
+  operator: string; source: string; total: string
   weight_kg: string; volumetric_kg: string | null; billable_kg: string
   base_amount: string; per_kg: string; minimum: string
   valid_from: string; valid_until: string | null
@@ -31,7 +32,7 @@ export type Shipment = {
   mode: 'prepago' | 'por_pagar' | 'cuenta_corporativa'; total: number; balance: number; paid: number; payment_status: string
   departure_id: number | null; bus_code: string | null; plate: string | null; scheduled_at: string | null
   slot_code: string | null; slot_kind: string | null; available_at: string | null
-  stored_at: string | null; arrived_at: string | null; registered_at: string; observations: string | null
+  stored_at: string | null; arrived_at: string | null; received_at: string | null; registered_at: string; observations: string | null
   fragile: boolean; special_conditions: boolean; requires_review: boolean; authorized: boolean; can_rotate: boolean
 }
 export type Trip = {
@@ -44,16 +45,18 @@ export type Trip = {
   parcel_count: number; parcel_limit: number; weight_used: number; volume_used: number
   max_weight_kg: number; max_volume_cm3: number; enabled: boolean
   source_url: string | null; external_reference: string | null; operator_website_url: string | null
+  carrier_logo_path: string | null
 }
 export type Bus = {
   transport_mode: TransportMode; id: number; code: string; plate: string; enabled: boolean
   website_url: string | null
 }
-export type PositionState = 'disponible' | 'reservada' | 'ocupada' | 'inhabilitada'
+export type PositionState = 'disponible' | 'reservada' | 'ocupada' | 'pendiente_liberacion' | 'inhabilitada'
 export type Position = {
   code: string; kind: 'rack' | 'casillero'; rack_code: string | null; level: number | null
   layout_row: number; layout_column: number; relative_width: number | string
   size: string; state: PositionState; width: number; height: number; depth: number; weight: number
+  opening_width: number; opening_height: number; opening_depth: number
   guide: string | null; mode: string | null; stored_at: string | null; accepts_fragile: boolean
 }
 export type Rack = { code: string; label: string; exterior_width: number; exterior_height: number; exterior_depth: number; positions: Position[] }
@@ -66,7 +69,7 @@ export type Event = {
   slot_code: string | null; previous_slot: string | null; notes: string | null
 }
 export type Alert = {
-  id: number; guide: string; slot_code: string | null; recipient: string | null; phone: string | null
+  id: number; kind: string; guide: string; slot_code: string | null; recipient: string | null; phone: string | null
   age_hours: number | string; available_at: string; mode: string; total: number; last_notification: string | null
   resolved_at: string | null; created_at: string
 }
@@ -85,8 +88,15 @@ export type LockerAppointment = {
 }
 export type OperatorVisit = Omit<PickupVisit, 'reference'> & { id: number; slot_code: string }
 
-export const BASE_URL = import.meta.env.VITE_API_URL ?? 'http://localhost:8000/api/v1'
+export const BASE_URL = (import.meta.env.MODE === 'netlify' ? '/api/v1' : import.meta.env.VITE_API_URL ?? '/api/v1').replace(/\/+$/, '')
 const tokenKey = 'smartlocker.session'
+const customerTokenKey = 'smartlocker.customer.session'
+
+export const getCustomerToken = () => sessionStorage.getItem(customerTokenKey)
+export function setCustomerToken(value: string | null) {
+  if (value) sessionStorage.setItem(customerTokenKey, value)
+  else sessionStorage.removeItem(customerTokenKey)
+}
 
 export function setToken(value: string | null) {
   if (value) sessionStorage.setItem(tokenKey, value)
@@ -95,7 +105,7 @@ export function setToken(value: string | null) {
 export const getToken = () => sessionStorage.getItem(tokenKey)
 
 async function response(path: string, method = 'GET', body?: object) {
-  const token = getToken()
+  const token = path.startsWith('/customer/account/') ? getCustomerToken() : getToken()
   const headers: Record<string, string> = {}
   if (token) headers.Authorization = 'Bearer ' + token
   if (body) headers['Content-Type'] = 'application/json'
@@ -113,6 +123,7 @@ async function response(path: string, method = 'GET', body?: object) {
 export const get = async <T,>(path: string): Promise<T> => (await response(path)).json()
 export const post = async <T,>(path: string, body?: object): Promise<T> => (await response(path, 'POST', body)).json()
 export const patch = async <T,>(path: string, body: object): Promise<T> => (await response(path, 'PATCH', body)).json()
+export const del = async <T,>(path: string): Promise<T> => (await response(path, 'DELETE')).json()
 export const getBlob = async (path: string) => (await response(path)).blob()
 export const shipmentPath = (guide: string) => '/shipments/guide/' + encodeURIComponent(guide)
 export const shipmentLink = (guide: string) => '/envios/' + encodeURIComponent(guide)
@@ -172,10 +183,15 @@ export const money = (value: number | string) => 'Bs ' + Number(value).toLocaleS
 export const dimensions = (parcel: { width: number; height: number; depth: number }) => `${parcel.width} × ${parcel.height} × ${parcel.depth} cm`
 export const paymentMode = (mode: string | null) => mode === 'prepago' ? 'Pago en origen' :
   mode === 'por_pagar' ? 'Pago en destino' : mode === 'cuenta_corporativa' ? 'Cuenta corporativa' : '—'
-export const sizeLabel = (size: string) => size === 'pequeno' ? 'Pequeño' : size.charAt(0).toUpperCase() + size.slice(1)
+const sizeLabels: Record<string, string> = {
+  pequeno: 'S · pequeño', mediano: 'M · mediano', grande: 'L · grande',
+}
+export const sizeLabel = (size: string) => sizeLabels[size] ?? size.charAt(0).toUpperCase() + size.slice(1)
 export const statusLabel = (status: string) => ({
+  pendiente_liberacion: 'Pendiente de liberación',
   disponible: 'Listo para retiro', ocupada: 'Ocupada', disponible_retiro: 'Listo para retiro',
   reservada: 'Reservada', inhabilitada: 'Inhabilitada', pendiente_deposito: 'Depósito pendiente',
+  cita_casillero_vencida: 'Cita de casillero vencida',
   espera_espacio: 'En espera de espacio', recibida_destino: 'Recibida en destino',
   revision: 'En revisión', entregada: 'Retirada', asignada_bus: 'Salida asignada',
   en_transito: 'En tránsito', en_carga: 'En carga', pendiente_transporte: 'Pendiente de transporte',

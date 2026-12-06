@@ -1,7 +1,8 @@
 from datetime import datetime
 from base64 import b64encode
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Query, Request
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 from pydantic import AwareDatetime, Field
 
@@ -33,6 +34,34 @@ def public_visit(guide, visit):
         "reference": f"R-{visit['id']:06d}" if visit else None,
         **{key: visit[key] if visit else None for key in ("scheduled_at", "arrived_at", "acknowledged_at")},
     }
+
+
+@router.get("/customer/shipments")
+def customer_shipments(request: Request, guide: str = Query(min_length=2, max_length=100)):
+    reference = guide.strip().upper()
+    with operation(request, public_access=True) as ops:
+        results = ops.store.all("""
+            SELECT p.guide,p.company_id,c.name AS company_name,p.carrier_company_id,
+                carrier.name AS carrier_name,p.carrier_reference,p.origin,p.destination,
+                p.transport_mode,p.service_type,p.status,p.site_code,s.kind AS slot_kind,
+                w.label AS site_name,w.timezone,w.opening_time,w.closing_time,
+                w.sunday_opening_time,w.sunday_closing_time,w.holiday_opening_time,w.holiday_closing_time,
+                CASE WHEN la.status='scheduled' AND la.expires_at<=clock_timestamp()
+                    THEN 'expired' ELSE la.status END AS appointment_status
+            FROM parcels p
+            JOIN companies c ON c.id=p.company_id
+            LEFT JOIN companies carrier ON carrier.id=p.carrier_company_id
+            LEFT JOIN slots s ON s.code=p.slot_code
+            LEFT JOIN warehouses w ON w.code=p.site_code
+            LEFT JOIN locker_appointments la ON la.guide=p.guide
+            WHERE upper(p.guide)=%s OR upper(COALESCE(p.carrier_reference,''))=%s
+            ORDER BY CASE WHEN upper(p.guide)=%s THEN 0 ELSE 1 END,p.registered_at DESC
+            LIMIT 10
+        """, (reference, reference, reference))
+    return JSONResponse(
+        content=jsonable_encoder({"results": results}),
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @router.get("/inbox/counts")
@@ -155,6 +184,9 @@ def client_action(body, request, scheduled_at: datetime | None = None, arrival=F
         if not parcel:
             return JSONResponse({"detail": "Verifica el código y que la encomienda esté disponible para retiro en rack."},
                                 status_code=403)
+        ops.store.run("SELECT set_config('smartlocker.public_access','off',true)")
+        ops.store.run("SELECT set_config('smartlocker.company_id',%s,true)", (parcel["company_id"],))
+        ops.store.run("SELECT set_config('smartlocker.site_code',%s,true)", (parcel["site_code"],))
         if arrival:
             visit = visits.arrive(parcel)
         elif scheduled_at:

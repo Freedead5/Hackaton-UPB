@@ -8,7 +8,7 @@ from psycopg.rows import dict_row
 
 SQL_DIRECTORY = Path(__file__).with_name("sql")
 WAREHOUSE_LOCK = 537_201_001
-MIGRATIONS = ("schema.sql", "002_operations.sql", "003_layout.sql", "004_audit.sql", "005_pickup_visits.sql", "006_bimodal.sql", "007_locker_window.sql", "008_tariff_local_date.sql", "009_b2b_tenants.sql", "010_transport_cargo_appointments.sql")
+MIGRATIONS = ("schema.sql", "002_operations.sql", "003_layout.sql", "004_audit.sql", "005_pickup_visits.sql", "006_bimodal.sql", "007_locker_window.sql", "008_tariff_local_date.sql", "009_b2b_tenants.sql", "010_transport_cargo_appointments.sql", "011_terrestrial_locker_scope.sql", "012_pilot_spaces.sql")
 
 
 @dataclass(frozen=True)

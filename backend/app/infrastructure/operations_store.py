@@ -22,8 +22,8 @@ LEFT JOIN corporate_accounts ca ON ca.company_id=p.company_id AND ca.code=p.corp
 TRIP = """
 SELECT d.*, b.transport_mode, b.code AS bus_code, b.plate, b.enabled, b.max_weight_kg, b.max_volume_cm3,
     b.website_url AS operator_website_url, b.capacity_confirmed, b.plate_confirmed,
-    c.name AS carrier_name,
-    (d.source_kind<>'demo' AND (d.source_updated_at IS NULL OR
+    c.name AS carrier_name,c.logo_path AS carrier_logo_path,
+    (d.source_kind NOT IN ('demo','registered') AND (d.source_updated_at IS NULL OR
         d.source_updated_at < clock_timestamp()-interval '24 hours')) AS source_stale,
     load.parcel_count, load.weight_used, load.volume_used, d.parcel_limit-load.parcel_count AS spaces
 FROM departures d JOIN buses b ON b.id=d.bus_id
@@ -38,10 +38,14 @@ SELECT s.*, w.city, p.guide, p.available_at, p.stored_at, p.status AS parcel_sta
     CASE WHEN NOT s.enabled THEN 'inhabilitada'
          WHEN p.guide IS NULL AND NOT smartlocker_slot_free(s.code) THEN 'ocupada'
          WHEN p.guide IS NULL THEN 'disponible'
-         WHEN p.status='pendiente_deposito' THEN 'reservada' ELSE 'ocupada' END AS state
+         WHEN p.status='pendiente_deposito' THEN 'reservada'
+         WHEN la.status='expired' OR (la.status='scheduled' AND la.expires_at<=clock_timestamp())
+             THEN 'pendiente_liberacion'
+         ELSE 'ocupada' END AS state
 FROM slots s JOIN warehouses w ON w.code=s.warehouse_code
 LEFT JOIN parcels p ON p.slot_code=s.code AND p.status NOT IN ('entregada','cancelada')
 LEFT JOIN payments m ON m.guide=p.guide
+LEFT JOIN locker_appointments la ON la.guide=p.guide AND la.slot_code=s.code
 """
 
 ACTIVE_RACK_VISITS = """
@@ -168,7 +172,7 @@ class OperationsStore:
         return self.one(TRIP + " WHERE d.id=%s", (key,))
 
     def trips(self, origin=None, destination=None, status=None, limit=100, offset=0,
-              company_id=None, transport_mode=None, available_after=None, available_only=False):
+              company_id=None, transport_mode=None, available_after=None, available_only=False, has_capacity=False):
         return self.all(TRIP + """
             WHERE (%s::text IS NULL OR d.origin=%s) AND (%s::text IS NULL OR d.destination=%s)
             AND (%s::text IS NULL OR d.status=%s)
@@ -177,13 +181,15 @@ class OperationsStore:
             AND (%s::timestamptz IS NULL OR d.scheduled_at >= %s)
             AND (NOT %s OR (
                 b.enabled AND b.capacity_confirmed AND d.status IN ('programada','en_carga')
-                AND d.source_kind IN ('demo','operator_import','official_api')
-                AND (d.source_kind='demo' OR d.source_updated_at >= clock_timestamp()-interval '24 hours')
+                AND d.source_kind IN ('demo','registered','operator_import','official_api')
+                AND (d.source_kind IN ('demo','registered') OR d.source_updated_at >= clock_timestamp()-interval '24 hours')
             ))
+            AND (NOT %s OR (load.parcel_count<d.parcel_limit AND load.weight_used<b.max_weight_kg
+                AND load.volume_used<b.max_volume_cm3))
             ORDER BY d.scheduled_at,d.id LIMIT %s OFFSET %s
         """, (origin, origin, destination, destination, status, status,
               company_id, company_id, transport_mode, transport_mode,
-              available_after, available_after, available_only, limit, offset))
+              available_after, available_after, available_only, has_capacity, limit, offset))
 
     def trip_parcels(self, key):
         return self.all(PARCEL + " WHERE p.departure_id=%s ORDER BY p.guide", (key,))
@@ -244,6 +250,11 @@ class OperationsStore:
             WHERE status='disponible' AND available_at < clock_timestamp()-interval '72 hours'
             ON CONFLICT (guide,kind) DO NOTHING RETURNING id,guide
         """)
+
+    def open_alert(self, guide, kind):
+        self.run("""INSERT INTO alerts (guide,kind) VALUES (%s,%s)
+            ON CONFLICT (guide,kind) DO UPDATE SET resolved_at=NULL,created_at=clock_timestamp()
+            WHERE alerts.resolved_at IS NOT NULL""", (guide, kind))
 
     def notification(self, guide, kind, channel, recipient, message, alert_id):
         return self.one("""

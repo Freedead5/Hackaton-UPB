@@ -19,7 +19,7 @@ services:
       SMARTLOCKER_DATABASE_URL: "postgresql://smartlocker:${SMARTLOCKER_POSTGRES_PASSWORD:-smartlocker-demo}@database:5432/smartlocker"
       SMARTLOCKER_CORS: "http://localhost:${FRONTEND_PORT:-5173},http://127.0.0.1:${FRONTEND_PORT:-5173}"
     ports:
-      - "127.0.0.1:${BACKEND_PORT:-8000}:8000"
+      - "127.0.0.1:${BACKEND_PORT:-8001}:8000"
     depends_on:
       database:
         condition: service_healthy
@@ -27,7 +27,7 @@ services:
   frontend:
     build: ./frontend
     environment:
-      VITE_API_URL: http://localhost:${BACKEND_PORT:-8000}/api/v1
+      SMARTLOCKER_API_TARGET: http://backend:8000
     ports:
       - "127.0.0.1:${FRONTEND_PORT:-5173}:5173"
     depends_on:

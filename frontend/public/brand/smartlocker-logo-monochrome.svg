@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 430 96" role="img" aria-labelledby="title desc">
-  <title id="title">SmartLocker Bimodal &amp; Aéreo · monocromático</title>
+  <title id="title">SmartLocker Bimodal · monocromático</title>
   <desc id="desc">Versión monocromática del casillero con encomienda en movimiento.</desc>
   <g transform="translate(8 8)" fill="#12344b">
     <rect x="3" y="3" width="62" height="74" rx="12"/>
@@ -10,5 +10,5 @@
     <path d="m48 41 5-7 6 2m-2-2 3 3-4 2" fill="none" stroke="#fff" stroke-linecap="round" stroke-linejoin="round" stroke-width="3"/>
   </g>
   <text x="92" y="47" fill="#12344b" font-family="Inter, Segoe UI, Arial, sans-serif" font-size="35" font-weight="750" letter-spacing="-1.2">SmartLocker</text>
-  <text x="94" y="72" fill="#12344b" font-family="Inter, Segoe UI, Arial, sans-serif" font-size="16" font-weight="600" letter-spacing="2.1">BIMODAL &amp; AÉREO</text>
+  <text x="94" y="72" fill="#12344b" font-family="Inter, Segoe UI, Arial, sans-serif" font-size="16" font-weight="600" letter-spacing="2.1">BIMODAL</text>
 </svg>

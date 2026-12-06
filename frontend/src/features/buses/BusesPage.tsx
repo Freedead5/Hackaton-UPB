@@ -1,26 +1,28 @@
 import { useEffect, useState } from 'react'
 import type { FormEvent } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
-import { BusFront, CalendarDays, Eye, FileText, RefreshCw, Search, Upload } from 'lucide-react'
+import { BusFront, CalendarDays, Eye, FileText, RefreshCw, Search } from 'lucide-react'
 import { ErrorNotice, Heading, Rows, Section, Status } from '../../components/OperationsUI'
+import { TransportIdentity } from '../../components/TransportIdentity'
 import { ShipmentDirectory } from '../../components/ShipmentDirectory'
+import { TripEditor } from './TripEditor'
 import {
   formatDate, get, invalidateOperations, patch, post, shipmentLink, shipmentPath,
   statusLabel, transportLabels, useAction, useQuery,
 } from '../../services/operations'
-import type { Shipment, TransportMode, TransportOperator, Trip, User } from '../../services/operations'
+import type { Shipment, TransportOperator, Trip, User } from '../../services/operations'
 
 export function BusesPage({ user }: { user: User }) {
   const [parameters] = useSearchParams()
   const linkedGuide = parameters.get('guia') ?? ''
   const linked = useQuery<Shipment>(linkedGuide ? shipmentPath(linkedGuide) : null, 6000)
   const linkedTrip = useQuery<Trip>(linked.data?.departure_id ? `/departures/${linked.data.departure_id}` : null, 6000)
-  const [mode, setMode] = useState<TransportMode>('terrestre')
+  const mode = 'terrestre'
   const operators = useQuery<TransportOperator[]>(`/transport-operators?mode=${mode}`)
   const [carrierId, setCarrierId] = useState('')
-  const tripsPath = carrierId
-    ? `/departures?mode=${mode}&carrier_company_id=${encodeURIComponent(carrierId)}`
-    : null
+  const own = carrierId === user.company_id
+  const tripsPath = own ? '/managed-departures' : carrierId
+    ? `/departures?mode=${mode}&carrier_company_id=${encodeURIComponent(carrierId)}` : null
   const trips = useQuery<Trip[]>(tripsPath, 8000)
   const cities = useQuery<{ code: string; name: string }[]>('/destinations')
   const [selected, setSelected] = useState<number>()
@@ -30,8 +32,8 @@ export function BusesPage({ user }: { user: User }) {
   const [day, setDay] = useState('')
   const [guide, setGuide] = useState(linkedGuide)
   const [suggestion, setSuggestion] = useState<{ trip: Trip | null; parcel: Shipment }>()
-  const [scheduleFile, setScheduleFile] = useState<File>()
-  const [importReport, setImportReport] = useState('')
+  const [editing, setEditing] = useState<number>()
+  const [cancelArmed, setCancelArmed] = useState<number>()
   const action = useAction()
   const city = (code: string) => cities.data?.find((item) => item.code === code)?.name ?? code
   const carrier = operators.data?.find((item) => item.id === carrierId)
@@ -52,7 +54,10 @@ export function BusesPage({ user }: { user: User }) {
   const trip = selected ? rows.find((row) => row.id === selected) ?? rows[0] :
     linkedGuide ? linkedTrip.data : rows[0]
   const manifest = useQuery<Shipment[]>(trip ? `/departures/${trip.id}/shipments` : null)
-  const refresh = () => { trips.refresh(); manifest.refresh(); invalidateOperations() }
+  const managed = trip?.company_id === user.company_id
+  const canEdit = user.role === 'admin' || user.role === 'envios'
+  const audit = useQuery<{ id: number; action: string; occurred_at: string; operator: string }[]>(managed && trip ? `/departures/${trip.id}/history` : null)
+  const refresh = () => { trips.refresh(); manifest.refresh(); audit.refresh(); linkedTrip.refresh(); invalidateOperations() }
 
   async function recommend(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -64,34 +69,16 @@ export function BusesPage({ user }: { user: User }) {
     if (result) setSuggestion(result)
   }
 
-  async function importSchedules() {
-    if (!scheduleFile || !carrier) return
-    setImportReport('')
-    const result = await action.act(async () => {
-      const payload = JSON.parse(await scheduleFile.text()) as Record<string, unknown>
-      return post<{ batch_id: number; entries_received: number; entries_available: number }>(
-        '/transport-schedules/import', { ...payload, carrier_company_id: carrier.id },
-      )
-    })
-    if (result) {
-      setImportReport(`Importación ${result.batch_id}: ${result.entries_received} registros; ${result.entries_available} elegibles ahora.`)
-      setScheduleFile(undefined)
-      refresh()
-    }
-  }
-
   const sourceLabel = (row: Trip) => row.source_kind === 'demo'
     ? 'DEMO · FICTICIO' : row.source_kind === 'operator_import'
-      ? 'Importación oficial' : row.source_kind === 'official_api' ? 'API del operador' : 'Pendiente de validar'
+      ? 'Importación histórica' : row.source_kind === 'registered' ? 'Registro interno' : 'Histórico'
   return <>
-    <Heading title="Viajes disponibles" subtitle="Consulta salidas existentes y vincula una guía. No se crean buses, vuelos ni horarios manualmente." icon={<BusFront />} />
+    <Heading title="Viajes terrestres" subtitle="Programa salidas, consulta el historial y vincula guías." icon={<BusFront />} />
     <section className="panel stack">
       <div><h2>Buscar por modalidad y empresa</h2>
-        <p className="muted">Solo aparecen salidas programadas con al menos dos horas de anticipación y capacidad confirmada. La hora se muestra en Bolivia.</p></div>
+        <p className="muted">Las salidas se muestran en hora de Bolivia. Para vincular una guía se requieren dos horas de anticipación y cupo.</p></div>
       <div className="fields two">
-        <label>Modalidad<select value={mode} onChange={(event) => {
-          setMode(event.target.value as TransportMode); setCarrierId(''); setSelected(undefined)
-        }}><option value="terrestre">Terrestre</option><option value="aereo">Aéreo</option></select></label>
+        <p className="badge">Modalidad terrestre</p>
         <label>Empresa transportadora<select value={carrierId} onChange={(event) => {
           setCarrierId(event.target.value); setSelected(undefined)
         }} disabled={!operators.data?.length}>
@@ -99,25 +86,12 @@ export function BusesPage({ user }: { user: User }) {
           {operators.data?.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
         </select></label>
       </div>
-      {carrier && <div className="actions">
-        {carrier.website_url && <a className="button secondary" href={carrier.website_url} target="_blank" rel="noreferrer">Sitio oficial · {carrier.name}</a>}
-        {carrier.schedule_docs_url && <a className="button secondary" href={carrier.schedule_docs_url} target="_blank" rel="noreferrer">Fuente / consulta de horarios</a>}
-        <span className="badge">{carrier.schedule_access_status === 'api_enabled' ? 'API habilitada' : 'API / convenio pendiente'}</span>
-      </div>}
-      {carrier && <p className="banner info">Los horarios de demostración se identifican como ficticios. El sitio público no proporciona una API consultable desde esta aplicación; las programaciones autorizadas se importan con procedencia y fecha.</p>}
-      {user.role === 'admin' && carrier && <details>
-        <summary>Importar archivo JSON oficial proporcionado por la transportadora</summary>
-        <div className="stack">
-          <p className="muted">La importación conserva empresa, fuente, hora de actualización y referencia de autorización. Placa y capacidades ausentes quedan pendientes; la salida no será elegible hasta confirmar capacidad.</p>
-          <label>Archivo de programación<input type="file" accept=".json,application/json" onChange={(event) => setScheduleFile(event.target.files?.[0])} /></label>
-          <button type="button" className="secondary" disabled={!scheduleFile || action.busy} onClick={() => { void importSchedules() }}>
-            <Upload size={16} /> Importar horarios autorizados
-          </button>
-          {importReport && <p className="banner success" role="status">{importReport}</p>}
-        </div>
-      </details>}
+      <TransportIdentity mode={mode} operator={carrier} />
       <ErrorNotice message={operators.error || trips.error || action.error} />
     </section>
+    {own && canEdit && <details className="panel portal-record"><summary>Registrar un bus o viaje</summary>
+      <TripEditor cities={cities.data ?? []} saved={(created) => { setSelected(created.id); refresh() }} />
+    </details>}
 
     {linked.data && <p className="banner info">
       <Link to={shipmentLink(linked.data.guide)}>{linked.data.guide}</Link>
@@ -144,7 +118,7 @@ export function BusesPage({ user }: { user: User }) {
               if (result) { setSuggestion(undefined); refresh() }
             }}>Vincular salida {suggestion.trip.external_reference ?? suggestion.trip.bus_code}</button>}
         </div>
-        <div className="split bus-subheading"><h2>Salidas elegibles</h2>
+        <div className="split bus-subheading"><h2>{own ? 'Programación e historial de mi empresa' : 'Salidas compatibles para vinculación'}</h2>
           <button type="button" className="secondary" onClick={refresh} aria-label="Actualizar salidas"><RefreshCw size={16} /></button>
         </div>
         <div className="panel filter-row">
@@ -165,7 +139,7 @@ export function BusesPage({ user }: { user: User }) {
           <td><Status value={row.status} /></td>
           <td><strong>{sourceLabel(row)}</strong><br />{row.source_stale ? 'DESACTUALIZADO · ' : ''}{formatDate(row.source_updated_at ?? row.last_updated_at)}</td>
           <td><button type="button" className="icon-button" aria-label={'Ver salida ' + row.bus_code} onClick={() => setSelected(row.id)}><Eye size={17} /></button></td>
-        </tr>)}</tbody></table>{rows.length === 0 && <p className="empty-state">No hay salidas elegibles con estos filtros. Confirma la programación oficial o consulta la transportadora.</p>}</div>
+        </tr>)}</tbody></table>{rows.length === 0 && <p className="empty-state">No hay salidas con estos filtros.</p>}</div>
       </section>
       {trip && <Section title={trip.carrier_name + ' · ' + (trip.external_reference ?? trip.bus_code)} icon={<CalendarDays />}>
         <Status value={trip.status} />
@@ -181,28 +155,33 @@ export function BusesPage({ user }: { user: User }) {
           ['Referencia de salida', trip.external_reference ?? '—'],
           ['Fuente', sourceLabel(trip)],
           ['Actualizado en fuente', formatDate(trip.source_updated_at)],
-          ['Última importación', formatDate(trip.last_updated_at)],
+          ['Última actualización', formatDate(trip.last_updated_at)],
         ]} />
         {trip.source_stale && <p className="banner warning">La fuente lleva más de 24 horas sin actualizarse. Confirma la salida antes de vincular.</p>}
-        {(trip.source_url || trip.operator_website_url) && <a className="button secondary"
-          href={trip.source_url ?? trip.operator_website_url ?? undefined} target="_blank" rel="noreferrer">
-          Abrir fuente del horario
-        </a>}
+        <TransportIdentity mode={mode} operator={{name: trip.carrier_name, logo_path: trip.carrier_logo_path}} />
         <div className="print-target"><h3>Paquetes cargados · manifiesto</h3>
           {manifest.data?.length ? <ul className="manifest">{manifest.data.map((item) =>
             <li key={item.guide}><strong>{item.guide}</strong> {item.recipient_name}</li>)}</ul> :
             <p className="muted">El horario publicado no confirma carga ni llegada de paquetes.</p>}
         </div>
-        <div className="actions">
+        {managed && <div className="actions">
           <button type="button" className="secondary" onClick={() => window.print()}><FileText size={16} /> Imprimir manifiesto</button>
-          {(trip.status === 'programada' || trip.status === 'en_carga' || trip.status === 'en_transito') &&
+          {user.role !== 'ventanilla' && (trip.status === 'programada' || trip.status === 'en_carga' || trip.status === 'en_transito') &&
             (trip.status === 'programada' ? [['load', 'Confirmar paquetes cargados'], ['depart', 'Registrar salida real']] :
               trip.status === 'en_carga' ? [['depart', 'Registrar salida real']] : [['arrive', 'Registrar llegada real']]).map(([operation, label]) =>
               <button key={operation} type="button" className="primary" disabled={action.busy} onClick={async () => {
                 const result = await action.act(() => post(`/departures/${trip.id}/${operation}`))
                 if (result) refresh()
               }}>{label}</button>)}
-        </div>
+          {canEdit && trip.status === 'programada' && <button type="button" className="secondary" onClick={() => setEditing(editing === trip.id ? undefined : trip.id)}>Editar viaje</button>}
+          {canEdit && ['programada','en_carga'].includes(trip.status) && <button type="button" className="secondary" disabled={action.busy} onClick={async () => {
+            if (cancelArmed !== trip.id) { setCancelArmed(trip.id); return }
+            if (await action.act(() => post(`/departures/${trip.id}/cancel`))) { setCancelArmed(undefined); refresh() }
+          }}>{cancelArmed === trip.id ? 'Confirmar cancelación' : 'Cancelar viaje'}</button>}
+        </div>}
+        {managed && editing === trip.id && <TripEditor key={trip.id} trip={trip} cities={cities.data ?? []} saved={() => { setEditing(undefined); refresh() }} />}
+        {managed && <details><summary>Historial de cambios</summary><ErrorNotice message={audit.error} />
+          <ul>{audit.data?.map((item) => <li key={item.id}>{statusLabel(item.action)} · {formatDate(item.occurred_at)} · {item.operator}</li>)}</ul></details>}
       </Section>}
     </div>
     <div className="workspace-list"><ShipmentDirectory title="Encomiendas y vinculación de salidas" stage="transport"
